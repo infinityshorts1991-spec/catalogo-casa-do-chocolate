@@ -15,9 +15,70 @@ function formatPriceBrl(cents) {
   return `R$ ${(Number(cents || 0) / 100).toFixed(2).replace('.', ',')}`;
 }
 
+const ORIGIN_LABELS = Object.freeze({
+  STOREFRONT_DIRECT: 'Vitrine Direta',
+  WHATSAPP_ASSISTED_STOREFRONT: 'WhatsApp + Vitrine',
+  WHATSAPP_DIRECT: 'WhatsApp Direto',
+  PANEL_MANUAL: 'Manual (Painel)',
+});
+
+const PAYMENT_METHOD_LABELS = Object.freeze({
+  CASH: 'Dinheiro',
+  PIX: 'Pix',
+  DEBIT_CARD: 'Débito',
+  CREDIT_CARD: 'Crédito',
+});
+
+function formatDeliveryLabel(raw) {
+  const up = String(raw || '').trim().toUpperCase();
+  if (up === 'DELIVERY') return 'Entrega';
+  if (up === 'PICKUP') return 'Retirada';
+  return raw ? String(raw) : '';
+}
+
+function formatPaymentSplits(order) {
+  const splits = Array.isArray(order.payment_splits)
+    ? order.payment_splits
+    : Array.isArray(order.paymentSplits)
+      ? order.paymentSplits
+      : [];
+
+  if (splits.length > 0) {
+    return splits
+      .map((sp) => {
+        const method = String(sp?.method || '').toUpperCase();
+        const label = PAYMENT_METHOD_LABELS[method] || method || 'Pagamento';
+        const amountCents = Number(sp?.amount_cents ?? sp?.amountCents ?? 0);
+        const amount = formatPriceBrl(amountCents);
+        const inst = Number(sp?.installments || 1);
+        let instSuffix = '';
+        if (method === 'CREDIT_CARD' && inst > 1) {
+          const baseVal = Number(
+            sp?.installment_value_cents ?? sp?.installmentValueCents ?? Math.floor(amountCents / inst)
+          );
+          const firstVal = Number(
+            sp?.first_installment_cents ?? sp?.firstInstallmentCents ?? amountCents - baseVal * (inst - 1)
+          );
+          instSuffix =
+            firstVal === baseVal
+              ? ` (${inst}x de ${formatPriceBrl(baseVal)})`
+              : ` (${inst}x: 1x ${formatPriceBrl(firstVal)} + ${inst - 1}x ${formatPriceBrl(baseVal)})`;
+        }
+        return `${label} ${amount}${instSuffix}`;
+      })
+      .join(' + ');
+  }
+
+  const rawMethod = order.payment_method || order.paymentMethod || '';
+  if (!rawMethod) return '';
+  const upper = String(rawMethod).toUpperCase();
+  return PAYMENT_METHOD_LABELS[upper] || String(rawMethod);
+}
+
 /**
  * OrdersView (Miolo): Pedidos organizados por dia (`.days-grid` / `.day-card`),
- * cancelamento e slots injetáveis (`exportOrdersPdf`, `shareReceipt`).
+ * exibindo modalidade, endereço, pagamento detalhado (simples, parcelado e híbrido),
+ * troco, origem, badge fora do expediente, telefone e observações.
  */
 class OrdersView {
   constructor(ctx) {
@@ -72,7 +133,17 @@ class OrdersView {
                 const isCancelled = status === 'CANCELLED';
                 const total = formatPriceBrl(o.total_cents ?? o.totalCents ?? 0);
                 const client = escapeHtml(o.client_name || o.clientName || 'Cliente');
+                const phone = o.customer_phone || o.customerPhone || null;
+                const origin = String(o.origin || '');
+                const originLabel = origin ? ORIGIN_LABELS[origin] || origin : '';
+                const deliveryLabel = formatDeliveryLabel(o.delivery_type || o.deliveryType);
+                const paymentSummary = formatPaymentSplits(o);
+                const cashTendered = o.cash_tendered_cents ?? o.cashTenderedCents ?? null;
+                const changeDue = o.change_due_cents ?? o.changeDueCents ?? null;
+                const afterHours = Boolean(o.after_hours_flag ?? o.afterHoursFlag);
+                const nextOpenLabel = o.next_open_label || o.nextOpenLabel || null;
                 const items = Array.isArray(o.items) ? o.items : [];
+
                 const itemsHtml = items.length
                   ? `<ul style="margin:4px 0;padding-left:18px;display:flex;flex-direction:column;gap:4px;">
                        ${items
@@ -81,34 +152,58 @@ class OrdersView {
                            const itemName = escapeHtml(
                              it.name || it.item_name || it.itemName || 'Produto'
                            );
+                           const codeSuffix =
+                             it.short_code || it.shortCode
+                               ? ` <span class="sf-short-code">#${escapeHtml(it.short_code || it.shortCode)}</span>`
+                               : '';
                            const subCents =
                              it.subtotal_cents ??
                              Number(it.price_cents ?? it.priceCents ?? 0) * qty;
                            return `<li style="white-space:normal;word-break:break-word;line-height:1.4;">
-                                     <strong>${qty}x ${itemName}</strong>
+                                     <strong>${qty}x ${itemName}</strong>${codeSuffix}
                                      <span style="color:var(--color-text-muted);"> — ${formatPriceBrl(subCents)}</span>
                                    </li>`;
                          })
                          .join('\n')}
                      </ul>`
                   : `<span style="color:var(--color-text-muted);font-size:0.88rem;">Itens não especificados</span>`;
-                const metaParts = [
-                  o.delivery_type || o.deliveryType
-                    ? `Entrega: ${escapeHtml(o.delivery_type || o.deliveryType)}`
+
+                const badges = [
+                  originLabel
+                    ? `<span class="badge-origin">${escapeHtml(originLabel)}</span>`
                     : '',
-                  o.payment_method || o.paymentMethod
-                    ? `Pagamento: ${escapeHtml(o.payment_method || o.paymentMethod)}`
+                  deliveryLabel
+                    ? `<span class="badge-delivery">${escapeHtml(deliveryLabel)}</span>`
                     : '',
-                  o.address ? `Endereço: ${escapeHtml(o.address)}` : '',
-                ].filter(Boolean);
+                  paymentSummary
+                    ? `<span class="badge-payment">${escapeHtml(paymentSummary)}</span>`
+                    : '',
+                  cashTendered !== null && cashTendered !== undefined
+                    ? `<span class="badge-change">Recebido: ${formatPriceBrl(cashTendered)}${changeDue !== null && changeDue !== undefined ? ` • Troco: ${formatPriceBrl(changeDue)}` : ''}</span>`
+                    : '',
+                  afterHours
+                    ? `<span class="badge-after-hours">Fora do Expediente${nextOpenLabel ? ` (${escapeHtml(nextOpenLabel)})` : ''}</span>`
+                    : '',
+                ]
+                  .filter(Boolean)
+                  .join('');
+
+                const detailLines = [
+                  phone ? `<div><strong>Telefone:</strong> ${escapeHtml(phone)}</div>` : '',
+                  o.address ? `<div><strong>Endereço:</strong> ${escapeHtml(o.address)}</div>` : '',
+                  o.notes ? `<div><strong>Observações:</strong> ${escapeHtml(o.notes)}</div>` : '',
+                ]
+                  .filter(Boolean)
+                  .join('');
 
                 return `<div style="padding:14px;border-radius:14px;background:var(--surface-input);display:flex;flex-direction:column;gap:8px;">
                           <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
                             <strong style="white-space:normal;word-break:break-word;">#${escapeHtml(String(o.id).slice(0, 8))} — ${client}</strong>
                             <span class="autonmax-status-badge">${status}</span>
                           </div>
+                          ${badges ? `<div class="order-meta-badges">${badges}</div>` : ''}
                           ${itemsHtml}
-                          ${metaParts.length ? `<div style="color:var(--color-text-muted);font-size:0.86rem;white-space:normal;word-break:break-word;">${metaParts.join(' • ')}</div>` : ''}
+                          ${detailLines ? `<div style="color:var(--color-text-muted);font-size:0.85rem;white-space:normal;word-break:break-word;display:flex;flex-direction:column;gap:3px;">${detailLines}</div>` : ''}
                           <span style="color:var(--color-primary);font-weight:800;font-size:1.05rem;">Total: ${total}</span>
                           <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:4px;">
                             <button type="button" class="exec-action-btn" data-share-order="${escapeHtml(o.id)}">Compartilhar</button>

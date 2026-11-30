@@ -16,6 +16,7 @@ const { ConversationRepository } = require('../core/storage/repositories/Convers
 const { AppointmentRepository } = require('../core/storage/repositories/AppointmentRepository');
 const { OrderRepository } = require('../core/storage/repositories/OrderRepository');
 const { QueueRepository } = require('../core/storage/repositories/QueueRepository');
+const { StorefrontRepository } = require('../core/storage/repositories/StorefrontRepository');
 const { LifecycleManager } = require('../core/lifecycle/LifecycleManager');
 
 const EXPECTED_TABLES = [
@@ -33,6 +34,8 @@ const EXPECTED_TABLES = [
   'reminders',
   'audit_logs',
   'partner_integrations',
+  'storefront_configs',
+  'storefront_categories',
 ];
 
 function createInMemorySetup() {
@@ -48,6 +51,7 @@ function createInMemorySetup() {
     appointments: new AppointmentRepository(dbManager),
     orders: new OrderRepository(dbManager),
     queue: new QueueRepository(dbManager),
+    storefront: new StorefrontRepository(dbManager),
   };
 }
 
@@ -56,13 +60,13 @@ describe('Layer 1 — Foundation, SQLite Storage & LifecycleManager', () => {
     // 1a. :memory:
     const memDb = new DatabaseManager({ dbPath: ':memory:' });
     const firstMem = memDb.init();
-    assert.deepEqual(firstMem.applied, [1, 2, 3, 4]);
-    assert.equal(firstMem.currentVersion, 4);
+    assert.deepEqual(firstMem.applied, [1, 2, 3, 4, 5]);
+    assert.equal(firstMem.currentVersion, 5);
 
     const secondMem = memDb.migrate();
     assert.deepEqual(secondMem.applied, []);
-    assert.deepEqual(secondMem.skipped, [1, 2, 3, 4]);
-    assert.equal(secondMem.currentVersion, 4);
+    assert.deepEqual(secondMem.skipped, [1, 2, 3, 4, 5]);
+    assert.equal(secondMem.currentVersion, 5);
 
     const partnerCols = memDb
       .getDb()
@@ -70,6 +74,42 @@ describe('Layer 1 — Foundation, SQLite Storage & LifecycleManager', () => {
       .all()
       .map((c) => c.name);
     assert.ok(partnerCols.includes('logo_data_url'), 'Migration 002 must add logo_data_url');
+
+    const catalogCols = memDb
+      .getDb()
+      .prepare('PRAGMA table_info(catalog_items)')
+      .all()
+      .map((c) => c.name);
+    for (const col of [
+      'short_code',
+      'sku',
+      'brand',
+      'category_id',
+      'photo_url',
+      'promo_price_cents',
+      'manual_sold_out',
+    ]) {
+      assert.ok(catalogCols.includes(col), `Migration 005 must add catalog_items.${col}`);
+    }
+
+    const orderCols = memDb
+      .getDb()
+      .prepare('PRAGMA table_info(orders)')
+      .all()
+      .map((c) => c.name);
+    for (const col of [
+      'origin',
+      'subtotal_cents',
+      'delivery_fee_cents',
+      'payment_splits_json',
+      'cash_tendered_cents',
+      'change_due_cents',
+      'after_hours_flag',
+      'next_open_label',
+      'checkout_metadata_json',
+    ]) {
+      assert.ok(orderCols.includes(col), `Migration 005 must add orders.${col}`);
+    }
 
     const memTables = memDb
       .getDb()
@@ -82,6 +122,63 @@ describe('Layer 1 — Foundation, SQLite Storage & LifecycleManager', () => {
     memDb.close();
     assert.equal(memDb.isOpen(), false);
 
+    // 1a-bis. Migration 005 backfill verification on pre-005 data
+    const { DatabaseSync } = require('node:sqlite');
+    const backfillDb = new DatabaseSync(':memory:');
+    try {
+      require('../core/storage/migrations/001_initial_schema').up(backfillDb);
+      require('../core/storage/migrations/002_partner_profile_extensions').up(backfillDb);
+      require('../core/storage/migrations/003_catalog_stock_control').up(backfillDb);
+      require('../core/storage/migrations/004_multitenant_perf_indexes').up(backfillDb);
+      backfillDb
+        .prepare("INSERT INTO partners (id, email, display_name) VALUES (?, ?, ?)")
+        .run('p-bf-1', 'bf1@autonmax.dev', 'Confeitaria Sabor & Arte');
+      backfillDb
+        .prepare(
+          "INSERT INTO catalog_items (id, partner_id, item_type, name, price_cents, version_hash) VALUES (?, ?, 'PRODUCT', 'Bolo', 4500, 'h1')"
+        )
+        .run('itm-p1', 'p-bf-1');
+      backfillDb
+        .prepare(
+          "INSERT INTO catalog_items (id, partner_id, item_type, name, price_cents, version_hash) VALUES (?, ?, 'SERVICE', 'Consultoria', 9000, 'h2')"
+        )
+        .run('itm-s1', 'p-bf-1');
+      backfillDb
+        .prepare(
+          "INSERT INTO orders (id, partner_id, client_name, items_json, total_cents) VALUES (?, ?, 'Ana', '[]', 4500)"
+        )
+        .run('ord-bf-1', 'p-bf-1');
+
+      const mig5 = require('../core/storage/migrations/005_storefront_and_checkout');
+      mig5.up(backfillDb);
+      // Idempotent second execution of up()
+      mig5.up(backfillDb);
+
+      const bfConfig = backfillDb
+        .prepare('SELECT * FROM storefront_configs WHERE partner_id = ?')
+        .get('p-bf-1');
+      assert.ok(bfConfig);
+      assert.equal(bfConfig.published, 0);
+      assert.equal(bfConfig.slug, 'confeitaria-sabor-arte');
+
+      const bfP = backfillDb
+        .prepare('SELECT short_code FROM catalog_items WHERE id = ?')
+        .get('itm-p1');
+      const bfS = backfillDb
+        .prepare('SELECT short_code FROM catalog_items WHERE id = ?')
+        .get('itm-s1');
+      assert.equal(bfP.short_code, 'P01');
+      assert.equal(bfS.short_code, 'S01');
+
+      const bfOrder = backfillDb
+        .prepare('SELECT subtotal_cents, total_cents, origin FROM orders WHERE id = ?')
+        .get('ord-bf-1');
+      assert.equal(bfOrder.subtotal_cents, 4500);
+      assert.equal(bfOrder.origin, 'WHATSAPP_DIRECT');
+    } finally {
+      backfillDb.close();
+    }
+
     // 1b. Temporary file on disk (verifies WAL + PRAGMAs + persistence)
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'autonmax-vnext-l1-'));
     const dbPath = path.join(tmpDir, 'nested', 'autonmax.db');
@@ -89,7 +186,7 @@ describe('Layer 1 — Foundation, SQLite Storage & LifecycleManager', () => {
 
     try {
       const migrationRes = fileDb.init();
-      assert.deepEqual(migrationRes.applied, [1, 2, 3, 4]);
+      assert.deepEqual(migrationRes.applied, [1, 2, 3, 4, 5]);
       assert.ok(fs.existsSync(dbPath), 'SQLite database file should be created');
 
       const pragmas = fileDb.getPragmas();
@@ -99,11 +196,12 @@ describe('Layer 1 — Foundation, SQLite Storage & LifecycleManager', () => {
       assert.equal(pragmas.busy_timeout, 5000);
 
       const applied = fileDb.getAppliedMigrations();
-      assert.equal(applied.length, 4);
+      assert.equal(applied.length, 5);
       assert.equal(applied[0].version, 1);
       assert.equal(applied[1].version, 2);
       assert.equal(applied[2].version, 3);
       assert.equal(applied[3].version, 4);
+      assert.equal(applied[4].version, 5);
 
       const idxRow = fileDb
         .getDb()
@@ -121,6 +219,20 @@ describe('Layer 1 — Foundation, SQLite Storage & LifecycleManager', () => {
         .get();
       assert.ok(perfIdxRow, 'Migration 004 composite index idx_catalog_partner_active_type must exist');
 
+      for (const idxName of [
+        'idx_storefront_configs_slug',
+        'idx_sf_categories_partner_order',
+        'idx_catalog_partner_short_code',
+        'idx_catalog_partner_category',
+        'idx_orders_partner_origin_created',
+      ]) {
+        const sfIdx = fileDb
+          .getDb()
+          .prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND name = ?")
+          .get(idxName);
+        assert.ok(sfIdx, `Migration 005 index ${idxName} must exist`);
+      }
+
       fileDb.close();
       assert.equal(fileDb.isOpen(), false);
 
@@ -129,7 +241,7 @@ describe('Layer 1 — Foundation, SQLite Storage & LifecycleManager', () => {
       try {
         const rerun = reopened.init();
         assert.deepEqual(rerun.applied, []);
-        assert.deepEqual(rerun.skipped, [1, 2, 3, 4]);
+        assert.deepEqual(rerun.skipped, [1, 2, 3, 4, 5]);
       } finally {
         reopened.close();
       }
@@ -352,7 +464,7 @@ describe('Layer 1 — Foundation, SQLite Storage & LifecycleManager', () => {
     const lifecycle = new LifecycleManager({
       drainTimeoutMs: 500,
       processRef: fakeProcess,
-      logger: { error() {} },
+      logger: { error() { } },
     });
 
     try {
@@ -401,7 +513,7 @@ describe('Layer 1 — Foundation, SQLite Storage & LifecycleManager', () => {
       const lifecycleWithError = new LifecycleManager({
         drainTimeoutMs: 200,
         processRef: new EventEmitter(),
-        logger: { error() {} },
+        logger: { error() { } },
       });
       lifecycleWithError.register('db-last', () => isolatedOrder.push('db-last'));
       lifecycleWithError.register('broken-step', () => {
@@ -421,8 +533,8 @@ describe('Layer 1 — Foundation, SQLite Storage & LifecycleManager', () => {
     }
   });
 
-  test('5. Contrato completo dos Repositórios: Auth, Customers, Conversations, Queue e Audit/Integrations', () => {
-    const { dbManager, partners, auth, customers, conversations, queue } =
+  test('5. Contrato completo dos Repositórios: Auth, Customers, Conversations, Queue, Storefront e Audit/Integrations', () => {
+    const { dbManager, partners, auth, catalog, customers, conversations, orders, queue, storefront } =
       createInMemorySetup();
 
     try {
@@ -555,6 +667,108 @@ describe('Layer 1 — Foundation, SQLite Storage & LifecycleManager', () => {
 
       const sent = queue.markOutboxSent('out-1');
       assert.equal(sent.status, 'SENT');
+
+      // StorefrontRepository, CatalogRepository (Wave 1), OrderRepository (Wave 1) & AccountSeeder
+      const { seedDefaultPartner } = require('../core/lifecycle/AccountSeeder');
+      const seeded = seedDefaultPartner({
+        partnerRepository: partners,
+        storefrontRepository: storefront,
+        email: 'seeder-sf@autonmax.dev',
+        password: 'secret-password',
+        displayName: 'Casa do Chocolate',
+      });
+      assert.equal(seeded.seeded, true);
+      const seededCfg = storefront.findConfigByPartnerId(seeded.partner.id);
+      assert.ok(seededCfg);
+      assert.equal(seededCfg.slug, 'casa-do-chocolate');
+      assert.equal(seededCfg.published, 0);
+
+      // Categories CRUD + atomic nullification on delete
+      const cat1 = storefront.createCategory(partner.id, { name: 'Trufas Artesanais', sortOrder: 1 });
+      const cat2 = storefront.createCategory(partner.id, { name: 'Trufas Artesanais', sortOrder: 2 });
+      assert.equal(cat1.slug, 'trufas-artesanais');
+      assert.notEqual(cat2.slug, cat1.slug);
+      assert.equal(storefront.listCategories(partner.id).length, 2);
+
+      // CatalogRepository short_code, promo hash, effective_price_cents, manual_sold_out
+      const legacyHash = CatalogRepository.computeVersionHash({
+        id: 'cmp-1',
+        itemType: 'PRODUCT',
+        name: 'Trufa',
+        description: '',
+        priceCents: 650,
+        durationMinutes: 30,
+      });
+      const promoHash = CatalogRepository.computeVersionHash({
+        id: 'cmp-1',
+        itemType: 'PRODUCT',
+        name: 'Trufa',
+        description: '',
+        priceCents: 650,
+        durationMinutes: 30,
+        promoPriceCents: 550,
+      });
+      assert.notEqual(legacyHash, promoHash);
+
+      const prdSf = catalog.create({
+        partnerId: partner.id,
+        itemType: 'PRODUCT',
+        name: 'Trufa Avelã',
+        priceCents: 650,
+        promoPriceCents: 550,
+        categoryId: cat1.id,
+        trackStock: true,
+        stockQuantity: 5,
+      });
+      assert.equal(prdSf.short_code, 'P01');
+      assert.equal(prdSf.effective_price_cents, 550);
+      assert.equal(prdSf.category_name, 'Trufas Artesanais');
+      assert.equal(prdSf.is_sold_out, false);
+      assert.equal(catalog.findByShortCode(partner.id, 'p01').id, prdSf.id);
+
+      // manual_sold_out blocks decrementStockAtomic
+      const pausedItem = catalog.setManualSoldOut(prdSf.id, partner.id, true);
+      assert.equal(pausedItem.is_sold_out, true);
+      assert.equal(catalog.decrementStockAtomic(prdSf.id, partner.id, 1).ok, false);
+      catalog.setManualSoldOut(prdSf.id, partner.id, false);
+      assert.equal(catalog.decrementStockAtomic(prdSf.id, partner.id, 2).remaining, 3);
+
+      // Delete category nullifies catalog_items.category_id atomically
+      assert.equal(storefront.deleteCategory(cat1.id, partner.id), true);
+      assert.equal(catalog.findById(prdSf.id, { partnerId: partner.id }).category_id, null);
+
+      // OrderRepository preserves version_hash/short_code/base_price_cents/promo_price_cents + checkout fields
+      const sfOrder = orders.create({
+        partnerId: partner.id,
+        customerId: customer.id,
+        clientName: 'Diego',
+        origin: 'STOREFRONT_DIRECT',
+        items: [{ catalogItemId: prdSf.id, qty: 2 }],
+        deliveryType: 'DELIVERY',
+        address: 'Rua Cacau, 123',
+        paymentSplits: [{ method: 'CASH', amount_cents: 1100, cash_tendered_cents: 2000 }],
+        cashTenderedCents: 2000,
+        changeDueCents: 900,
+        afterHoursFlag: true,
+        nextOpenLabel: 'amanhã às 09:00',
+        checkoutMetadata: { source: 'test' },
+      });
+      assert.equal(sfOrder.origin, 'STOREFRONT_DIRECT');
+      assert.equal(sfOrder.subtotal_cents, 1100);
+      assert.equal(sfOrder.delivery_fee_cents, 0);
+      assert.equal(sfOrder.total_cents, 1100);
+      assert.equal(sfOrder.cash_tendered_cents, 2000);
+      assert.equal(sfOrder.change_due_cents, 900);
+      assert.equal(sfOrder.after_hours_flag, true);
+      assert.equal(sfOrder.items[0].short_code, 'P01');
+      assert.equal(sfOrder.items[0].base_price_cents, 650);
+      assert.equal(sfOrder.items[0].promo_price_cents, 550);
+      assert.equal(sfOrder.items[0].version_hash, prdSf.version_hash);
+
+      const metrics = storefront.getStorefrontMetrics(partner.id);
+      assert.equal(metrics.totalOrders, 1);
+      assert.equal(metrics.byOrigin.STOREFRONT_DIRECT.count, 1);
+      assert.equal(metrics.afterHoursCount, 1);
     } finally {
       dbManager.close();
     }
@@ -569,6 +783,7 @@ describe('Layer 1 — Foundation, SQLite Storage & LifecycleManager', () => {
       conversations,
       appointments,
       orders,
+      storefront,
     } = createInMemorySetup();
 
     try {
@@ -652,6 +867,19 @@ describe('Layer 1 — Foundation, SQLite Storage & LifecycleManager', () => {
       assert.equal(catalog.findById(svcA.id, { partnerId: pA.id }).name, 'Serviço A');
       assert.equal(appointments.findById(apptA.id, { partnerId: pA.id }).status, 'CONFIRMED');
       assert.equal(orders.findById(orderA.id, { partnerId: pA.id }).status, 'CONFIRMED');
+
+      // Storefront cross-tenant slug collision & category isolation
+      storefront.ensureConfig(pA.id, { slug: 'loja-a', title: 'Loja A' });
+      storefront.ensureConfig(pB.id, { slug: 'loja-b', title: 'Loja B' });
+      assert.equal(storefront.isSlugAvailable('loja-a', pA.id), true);
+      assert.equal(storefront.isSlugAvailable('loja-a', pB.id), false);
+      assert.throws(
+        () => storefront.upsertConfig(pB.id, { slug: 'loja-a' }),
+        (err) => err.code === 'SLUG_ALREADY_TAKEN' && err.statusCode === 409
+      );
+      const catA = storefront.createCategory(pA.id, { name: 'Categoria A' });
+      assert.equal(storefront.findCategoryById(catA.id, { partnerId: pB.id }), null);
+      assert.equal(storefront.deleteCategory(catA.id, pB.id), false);
 
       // Parameterized DB_PATH resolution
       const prevDbPath = process.env.DB_PATH;

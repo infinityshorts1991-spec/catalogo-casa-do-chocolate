@@ -1,6 +1,7 @@
 'use strict';
 
 const { ensureFeatureEnabled } = require('./FeatureRoutes');
+const { parseSessionKey } = require('../../messaging/SessionManager');
 
 /**
  * Registers Conversation, History, Soft-Pause, and Operator Intervention routes.
@@ -126,6 +127,26 @@ function createConversationRoutes(deps) {
           );
         }
 
+        const partnerSessions = sessionManager.listPartnerSessions(params.partnerId);
+        let sessionKey =
+          partnerSessions[0]?.sessionKey || `pme:${params.partnerId}`;
+        if (body.sessionKey) {
+          let parsedSk;
+          try {
+            parsedSk = parseSessionKey(String(body.sessionKey));
+          } catch {
+            return sendError(400, 'VALIDATION_ERROR', 'sessionKey inválido.');
+          }
+          if (parsedSk.partnerId !== String(params.partnerId)) {
+            return sendError(
+              403,
+              'FORBIDDEN',
+              'Acesso negado: sessionKey pertence a outro parceiro.'
+            );
+          }
+          sessionKey = parsedSk.canonicalKey;
+        }
+
         const msg = conversationRepository.addMessage({
           conversationId: conv.id,
           partnerId: params.partnerId,
@@ -142,12 +163,6 @@ function createConversationRoutes(deps) {
             text,
           });
         }
-
-        const partnerSessions = sessionManager.listPartnerSessions(params.partnerId);
-        const sessionKey =
-          body.sessionKey ||
-          partnerSessions[0]?.sessionKey ||
-          `pme:${params.partnerId}`;
 
         const outbox = sessionManager.outboxWorker.enqueueDirect({
           sessionKey,

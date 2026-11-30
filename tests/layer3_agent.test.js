@@ -1051,6 +1051,8 @@ describe('Layer 3 — Motor Agêntico, Trava Atômica (Elo 3) & VoiceAdapter', (
                 arguments: {
                   items: [{ item_id: 'prd-pomada-l3', qty: 1 }],
                   client_name: 'Maria',
+                  delivery_type: 'PICKUP',
+                  payment_method: 'PIX',
                   confirmed: true,
                 },
               },

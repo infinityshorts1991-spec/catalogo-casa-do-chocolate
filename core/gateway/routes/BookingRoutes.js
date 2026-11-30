@@ -57,7 +57,19 @@ function createBookingRoutes(deps) {
         if (!partner) {
           return sendError(404, 'PARTNER_NOT_FOUND', 'Parceiro não encontrado.');
         }
-        const dateStr = query.get('date') || nowSP().dateStr;
+        const rawDateParam = query.get('date');
+        if (
+          rawDateParam !== null &&
+          rawDateParam !== '' &&
+          !/^\d{4}-\d{2}-\d{2}$/.test(String(rawDateParam).trim())
+        ) {
+          return sendError(
+            400,
+            'VALIDATION_ERROR',
+            'Parâmetro date inválido. Esperado formato YYYY-MM-DD.'
+          );
+        }
+        const dateStr = rawDateParam ? String(rawDateParam).trim() : nowSP().dateStr;
         const appointments = bookingService.listByDate(params.partnerId, dateStr);
         const { buffer } = pdfService.buildAppointmentsPdf({
           partnerName: partner.display_name,
@@ -69,6 +81,7 @@ function createBookingRoutes(deps) {
           'Content-Type': 'application/pdf',
           'Content-Disposition': `inline; filename="agenda_${dateStr}.pdf"`,
           'Content-Length': buffer.length,
+          'X-Content-Type-Options': 'nosniff',
         });
         res.end(buffer);
       },

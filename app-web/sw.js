@@ -29,7 +29,22 @@ self.addEventListener('fetch', (event) => {
   if (req.method !== 'GET') return;
 
   const url = new URL(req.url);
-  if (url.pathname.startsWith('/api/') || url.pathname === '/health') {
+  if (url.origin !== self.location.origin) {
+    return;
+  }
+
+  const normPath = url.pathname.replace(/\/{2,}/g, '/').toLowerCase();
+  if (
+    normPath === '/api' ||
+    normPath.startsWith('/api/') ||
+    normPath === '/health' ||
+    normPath === '/loja' ||
+    normPath.startsWith('/loja/') ||
+    normPath === '/storefront' ||
+    normPath.startsWith('/storefront/') ||
+    normPath === '/media' ||
+    normPath.startsWith('/media/')
+  ) {
     return;
   }
 

@@ -2,8 +2,40 @@
 
 const { icon } = require('../components/Icons');
 
+function escapeHtml(value) {
+  return String(value ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function safeImageUrl(raw) {
+  if (!raw || typeof raw !== 'string') return '';
+  const trimmed = raw.trim();
+  if (!trimmed || /[\x00-\x1F\x7F"'`()<>\\]/.test(trimmed)) return '';
+  if (trimmed.startsWith('//')) return '';
+  if (/^(?:\.\/|\/media\/|\/assets\/)[A-Za-z0-9_./-]+$/i.test(trimmed)) {
+    return trimmed.includes('..') ? '' : trimmed;
+  }
+  if (/^data:image\/(?:png|jpeg|jpg|webp);base64,[A-Za-z0-9+/=]+$/i.test(trimmed)) {
+    return trimmed;
+  }
+  if (/^https?:\/\//i.test(trimmed)) {
+    try {
+      const u = new URL(trimmed);
+      return u.protocol === 'http:' || u.protocol === 'https:' ? u.href : '';
+    } catch {
+      return '';
+    }
+  }
+  return '';
+}
+
 const PRIMARY_TABS = Object.freeze([
   { id: 'dashboard', label: 'Painel de Configurações', iconName: 'settings', flag: null },
+  { id: 'storefront', label: 'Vitrine Online', iconName: 'globe', flag: null },
   { id: 'conversations', label: 'Atendimentos Ativos', iconName: 'message-square', flag: null },
 ]);
 
@@ -85,10 +117,10 @@ class AppShell {
       navButtons,
       `    </nav>`,
       `    <div class="user-cluster">`,
-      `      <button type="button" class="autonmax-btn autonmax-btn-secondary" data-shell-action="toggle-mode" title="Alternar modo de interface">Modo: ${modeLabel}</button>`,
+      `      <button type="button" class="autonmax-btn autonmax-btn-secondary" data-shell-action="toggle-mode" title="Alternar modo de interface">Modo: ${escapeHtml(modeLabel)}</button>`,
       `      <div class="user-profile-chip" data-partner-chip="true">`,
-      `        <img src="${this.partnerLogoUrl}" alt="${this.partnerName}" class="user-avatar" onerror="this.style.display='none'" />`,
-      `        <span class="user-name">${this.partnerName}</span>`,
+      `        <img src="${escapeHtml(safeImageUrl(this.partnerLogoUrl))}" alt="${escapeHtml(this.partnerName)}" class="user-avatar" onerror="this.style.display='none'" />`,
+      `        <span class="user-name">${escapeHtml(this.partnerName)}</span>`,
       `      </div>`,
       `      <button type="button" class="logout-btn" data-shell-action="logout">${icon('log-out', { size: 16 })} <span>Sair</span></button>`,
       `    </div>`,

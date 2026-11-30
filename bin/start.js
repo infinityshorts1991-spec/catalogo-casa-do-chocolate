@@ -12,12 +12,16 @@ const { ConversationRepository } = require('../core/storage/repositories/Convers
 const { AppointmentRepository } = require('../core/storage/repositories/AppointmentRepository');
 const { OrderRepository } = require('../core/storage/repositories/OrderRepository');
 const { QueueRepository } = require('../core/storage/repositories/QueueRepository');
+const { StorefrontRepository } = require('../core/storage/repositories/StorefrontRepository');
 
 const { CatalogService } = require('../core/domain/CatalogService');
 const { BookingService } = require('../core/domain/BookingService');
 const { OrderService } = require('../core/domain/OrderService');
 const { CustomerService } = require('../core/domain/CustomerService');
 const { PdfService } = require('../core/domain/PdfService');
+const { PaymentCalculator } = require('../core/domain/PaymentCalculator');
+const { StoreHoursService } = require('../core/domain/StoreHoursService');
+const { StorefrontService } = require('../core/domain/StorefrontService');
 
 const { PromptPin } = require('../core/ai/PromptPin');
 const { LlmRouter } = require('../core/ai/LlmRouter');
@@ -33,6 +37,8 @@ const { OutboundQueueWorker } = require('../core/messaging/OutboundQueueWorker')
 const { PauseController } = require('../core/messaging/PauseController');
 
 const { GatewayServer } = require('../core/gateway/Server');
+const { MediaStorageService } = require('../core/gateway/MediaStorageService');
+const { PublicRateLimiter } = require('../core/gateway/middlewares/PublicRateLimiter');
 const { LifecycleManager } = require('../core/lifecycle/LifecycleManager');
 const { KeepAliveService } = require('../core/lifecycle/KeepAliveService');
 const { SqliteResilienceService } = require('../core/lifecycle/SqliteResilienceService');
@@ -143,10 +149,12 @@ async function bootstrap(options = {}) {
   const appointmentRepository = new AppointmentRepository(dbManager);
   const orderRepository = new OrderRepository(dbManager);
   const queueRepository = new QueueRepository(dbManager);
+  const storefrontRepository = new StorefrontRepository(dbManager);
 
   // Idempotent default PME admin account seed (when ADMIN_EMAIL + ADMIN_PASSWORD configured)
   const seededPartner = seedDefaultPartner({
     partnerRepository,
+    storefrontRepository,
     email: options.adminEmail,
     password: options.adminPassword,
     displayName: options.adminDisplayName,
@@ -155,7 +163,41 @@ async function bootstrap(options = {}) {
   });
 
   // Layer 2 — Domain Services
-  const catalogService = new CatalogService({ dbManager, catalogRepository });
+  const storeHoursService = new StoreHoursService();
+  const paymentCalculator = new PaymentCalculator();
+  const resolvedMediaDir =
+    options.mediaDir ||
+    process.env.MEDIA_DIR ||
+    path.join(path.dirname(resolvedDbPath), 'media');
+  const mediaStorageService = new MediaStorageService({
+    mediaDir: resolvedMediaDir,
+    storefrontRepository,
+    partnerRepository,
+    orphanMaxAgeMs: options.mediaOrphanMaxAgeMs,
+    orphanSweepIntervalMs: options.mediaOrphanSweepIntervalMs,
+  });
+  if (options.startMediaCleanup !== false) {
+    mediaStorageService.startOrphanCleanupTimer();
+  }
+
+  let sessionManagerRef = null;
+  const storefrontService = new StorefrontService({
+    dbManager,
+    storefrontRepository,
+    catalogRepository,
+    partnerRepository,
+    storeHoursService,
+    mediaStorageService,
+    publicBaseUrl: options.publicBaseUrl,
+    whatsappPhoneResolver: (partnerId) =>
+      sessionManagerRef ? sessionManagerRef.getConnectedPhoneForPartner(partnerId) : null,
+  });
+
+  const catalogService = new CatalogService({
+    dbManager,
+    catalogRepository,
+    onCatalogMutated: (partnerId) => storefrontService.invalidatePartnerCache(partnerId),
+  });
   const bookingService = new BookingService({
     dbManager,
     appointmentRepository,
@@ -166,6 +208,11 @@ async function bootstrap(options = {}) {
     dbManager,
     orderRepository,
     catalogRepository,
+    partnerRepository,
+    storefrontRepository,
+    paymentCalculator,
+    storeHoursService,
+    onStockMutated: (partnerId) => storefrontService.invalidatePartnerCache(partnerId),
   });
   const customerService = new CustomerService({ dbManager, customerRepository });
   const pdfService = new PdfService();
@@ -187,17 +234,21 @@ async function bootstrap(options = {}) {
     bookingService,
     orderService,
     customerService,
+    storefrontService,
+    storeHoursService,
+    paymentCalculator,
     partnerRepository,
     conversationRepository,
     appointmentRepository,
     orderRepository,
+    storefrontRepository,
+    publicBaseUrl: options.publicBaseUrl,
   });
 
   // Layer 4 — Resilient Messaging
   const pauseController = new PauseController({ conversationRepository });
   const debouncer = new MessageDebouncer();
 
-  let sessionManagerRef = null;
   const channelAdapter =
     options.channelAdapter ||
     new WhatsAppBaileysAdapter({
@@ -231,6 +282,7 @@ async function bootstrap(options = {}) {
     queueRepository,
   });
   sessionManagerRef = sessionManager;
+  storefrontService.sessionManager = sessionManager;
   sessionManager.bindInboundPipeline();
 
   const sessionWatchdog = new SessionWatchdog({
@@ -247,6 +299,11 @@ async function bootstrap(options = {}) {
   lifecycle.register('outbox-worker', () => outboxWorker.stop());
 
   // Layer 5 — Gateway REST, SSE & Webhooks
+  const publicRateLimiter = new PublicRateLimiter({
+    storefrontLimitPerMin: options.storefrontRateLimitPerMin,
+    mediaLimitPerMin: options.storefrontMediaRateLimitPerMin,
+  });
+
   const server = new GatewayServer({
     dbManager,
     partnerRepository,
@@ -255,10 +312,15 @@ async function bootstrap(options = {}) {
     conversationRepository,
     appointmentRepository,
     queueRepository,
+    storefrontRepository,
     catalogService,
     bookingService,
     orderService,
     pdfService,
+    storefrontService,
+    mediaStorageService,
+    publicRateLimiter,
+    storefrontWebDir: options.storefrontWebDir,
     promptPin,
     llmRouter,
     agentEngine,
@@ -268,6 +330,11 @@ async function bootstrap(options = {}) {
 
   // Forward guard & appointment/order commits from AgentEngine or SessionManager to SSE/Webhooks if desired
   lifecycle.register('http-gateway', () => server.close());
+  lifecycle.register('storefront-cache-and-limiter', () => {
+    storefrontService.clearCache();
+    mediaStorageService.stop();
+    publicRateLimiter.stop();
+  });
 
   let listenInfo = null;
   if (options.startHttp !== false) {
@@ -327,6 +394,10 @@ async function bootstrap(options = {}) {
     dbManager,
     sqliteResilience,
     seededPartner,
+    storefrontRepository,
+    storefrontService,
+    mediaStorageService,
+    publicRateLimiter,
     promptPin,
     llmRouter,
     agentEngine,

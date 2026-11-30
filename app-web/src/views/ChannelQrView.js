@@ -1,5 +1,19 @@
 'use strict';
 
+function escapeHtml(value) {
+  return String(value ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function safeQrDataUrl(raw) {
+  const s = String(raw || '').trim();
+  return /^data:image\/(?:png|jpeg|webp);base64,[A-Za-z0-9+/=\s]+$/i.test(s) ? s : '';
+}
+
 /**
  * ChannelQrView (Miolo): Pareamento WhatsApp QR Code com degradação elegante offline.
  */
@@ -21,12 +35,13 @@ class ChannelQrView {
     const mode = this.ctx.uiMode;
     const online = this.ctx.ports.network.isOnline();
     const disabledAttr = online ? '' : 'disabled aria-disabled="true"';
+    const safeQr = safeQrDataUrl(session.qrCodeBase64);
 
     const qrBlock = !online
       ? `<p style="color: var(--color-warning);">Pareamento QR exige internet ativa.</p>`
-      : session.qrCodeBase64
-        ? `<img alt="WhatsApp QR Code" src="${session.qrCodeBase64}" />`
-        : `<p style="color: var(--color-text-muted);">Status da sessão: ${session.status || 'DISCONNECTED'}</p>`;
+      : safeQr
+        ? `<img alt="WhatsApp QR Code" src="${escapeHtml(safeQr)}" />`
+        : `<p style="color: var(--color-text-muted);">Status da sessão: ${escapeHtml(session.status || 'DISCONNECTED')}</p>`;
 
     return [
       `<section data-view="channel" data-ui-mode="${mode}">`,

@@ -100,6 +100,44 @@ function runStaticBoundaryAudit() {
     }
   }
 
+  const storefrontRequiredFiles = [
+    'storefront-web/index.html',
+    'storefront-web/css/store.css',
+    'storefront-web/js/store.js',
+  ];
+  for (const relFile of storefrontRequiredFiles) {
+    const absFile = path.join(VNEXT_ROOT, relFile);
+    if (!fs.existsSync(absFile) || !fs.statSync(absFile).isFile()) {
+      throw new Error(`Missing required storefront asset: ${relFile}`);
+    }
+  }
+
+  const swPath = path.join(VNEXT_ROOT, 'app-web', 'sw.js');
+  if (!fs.existsSync(swPath)) {
+    throw new Error('Missing app-web/sw.js');
+  }
+  const swContent = fs.readFileSync(swPath, 'utf8');
+  for (const bypassToken of ['/loja/', '/loja', '/storefront/', '/media/']) {
+    if (!swContent.includes(bypassToken)) {
+      throw new Error(`app-web/sw.js missing required bypass for ${bypassToken}`);
+    }
+  }
+
+  const donorCheckDirs = [
+    path.join(VNEXT_ROOT, 'core'),
+    path.join(VNEXT_ROOT, 'app-web', 'src'),
+    path.join(VNEXT_ROOT, 'storefront-web'),
+  ];
+  for (const dir of donorCheckDirs) {
+    for (const filePath of collectJsFiles(dir)) {
+      const rel = path.relative(VNEXT_ROOT, filePath).replace(/\\/g, '/');
+      const content = fs.readFileSync(filePath, 'utf8');
+      if (content.includes('catalogo-casa-do-chocolate')) {
+        throw new Error(`Donor folder reference found in ${rel}`);
+      }
+    }
+  }
+
   console.log(
     `[verify 2/4] Static Boundary Audit OK (${coreJsFiles.length} core files checked)`
   );
@@ -127,9 +165,12 @@ function runContractTestSuite() {
     'tests/layer6_offline_deploy.test.js',
     'tests/layer7_multitenant_stress.test.js',
     'tests/layer8_security_race_toctou.test.js',
+    'tests/layer9_storefront_checkout.test.js',
+    'tests/layer10_redteam_adversarial.test.js',
+    'tests/layer11_adherence_promise_vs_delivery.test.js',
   ];
 
-  console.log('[verify 4/4] Running Layers 1..8 contract, stress & TOCTOU security test suite...');
+  console.log('[verify 4/4] Running Layers 1..11 contract, stress, TOCTOU, storefront, redteam & adherence test suite...');
   const result = spawnSync(process.execPath, ['--test', ...testFiles], {
     cwd: VNEXT_ROOT,
     stdio: 'inherit',

@@ -1,6 +1,7 @@
 'use strict';
 
 const { formatFriendly, formatPriceCents } = require('../domain/RegionalNormalizer');
+const { formatSplitsLabel } = require('../domain/PaymentCalculator');
 
 const QUESTION_CLAUSE_RE =
   /\b(posso|quer|deseja|gostaria|vamos|pode)\s+confirmar\b[^.!\n]*\??/gi;
@@ -22,50 +23,145 @@ const GENERIC_CONFIRM_CLAIM_RES = [
   /\b(?:est[aá]|ficou)\s+confirmad[oa]\b/i,
 ];
 
+const ORIGIN_LABELS_PT = Object.freeze({
+  STOREFRONT_DIRECT: 'Vitrine Online',
+  WHATSAPP_ASSISTED_STOREFRONT: 'WhatsApp (via Vitrine)',
+  WHATSAPP_DIRECT: 'WhatsApp Direto',
+  PANEL_MANUAL: 'Painel Manual',
+});
+
+function formatOriginLabel(origin) {
+  const key = String(origin || '').toUpperCase();
+  return ORIGIN_LABELS_PT[key] || null;
+}
+
+function formatDeliveryLabel(deliveryType) {
+  const val = String(deliveryType || '').toUpperCase();
+  if (val === 'DELIVERY') return 'Entrega';
+  if (val === 'PICKUP') return 'Retirada na loja';
+  return deliveryType || null;
+}
+
+function formatLegacyPaymentMethod(method) {
+  const upper = String(method || '').toUpperCase();
+  if (upper === 'PIX') return 'Pix';
+  if (upper === 'CASH') return 'Dinheiro';
+  if (upper === 'DEBIT_CARD') return 'Cartão de Débito';
+  if (upper === 'CREDIT_CARD') return 'Cartão de Crédito';
+  return method;
+}
+
 /**
- * Parses Brazilian currency mentions (`R$ 50,00`, `R$ 1.250,50`, `R$ 10`) into integer cents.
+ * Adds an integer cents value to `allowed` Set when valid.
+ * @param {Set<number>} allowed
+ * @param {unknown} val
+ */
+function addCentsIfValid(allowed, val) {
+  if (val === undefined || val === null || val === '') return;
+  const n = Number(val);
+  if (Number.isInteger(n) && n >= 0) {
+    allowed.add(n);
+  }
+}
+
+/**
+ * Adds every valid integer cent value from an array.
+ * @param {Set<number>} allowed
+ * @param {unknown} arr
+ */
+function addWhitelistArray(allowed, arr) {
+  if (!Array.isArray(arr)) return;
+  for (const val of arr) {
+    addCentsIfValid(allowed, val);
+  }
+}
+
+/**
+ * Adds authoritative monetary values from an order/quote items list.
+ * @param {Set<number>} allowed
+ * @param {unknown} items
+ */
+function addItemListCents(allowed, items) {
+  if (!Array.isArray(items)) return;
+  for (const it of items) {
+    if (!it || typeof it !== 'object') continue;
+    addCentsIfValid(allowed, it.price_cents);
+    addCentsIfValid(allowed, it.base_price_cents);
+    addCentsIfValid(allowed, it.promo_price_cents);
+    addCentsIfValid(allowed, it.effective_price_cents);
+    addCentsIfValid(allowed, it.subtotal_cents);
+  }
+}
+
+/**
+ * Adds authoritative monetary values from payment splits (amounts, installments, tendered, change).
+ * @param {Set<number>} allowed
+ * @param {unknown} splits
+ */
+function addSplitListCents(allowed, splits) {
+  if (!Array.isArray(splits)) return;
+  for (const sp of splits) {
+    if (!sp || typeof sp !== 'object') continue;
+    addCentsIfValid(allowed, sp.amount_cents);
+    addCentsIfValid(allowed, sp.installment_value_cents);
+    addCentsIfValid(allowed, sp.first_installment_cents);
+    addCentsIfValid(allowed, sp.cash_tendered_cents);
+    addCentsIfValid(allowed, sp.change_due_cents);
+  }
+}
+
+function parseAmountToCents(rawNum) {
+  let cents = null;
+  if (rawNum.includes(',')) {
+    const cleaned = rawNum.replace(/\./g, '');
+    const [wholeStr, decStr = ''] = cleaned.split(',');
+    const whole = parseInt(wholeStr, 10);
+    const dec = parseInt(decStr.padEnd(2, '0').slice(0, 2), 10);
+    if (!Number.isNaN(whole) && !Number.isNaN(dec)) {
+      cents = whole * 100 + dec;
+    }
+  } else if (rawNum.includes('.')) {
+    const parts = rawNum.split('.');
+    const last = parts[parts.length - 1];
+    if (last.length <= 2) {
+      const whole = parseInt(parts.slice(0, -1).join(''), 10);
+      const dec = parseInt(last.padEnd(2, '0'), 10);
+      if (!Number.isNaN(whole) && !Number.isNaN(dec)) {
+        cents = whole * 100 + dec;
+      }
+    } else {
+      const whole = parseInt(parts.join(''), 10);
+      if (!Number.isNaN(whole)) {
+        cents = whole * 100;
+      }
+    }
+  } else {
+    const whole = parseInt(rawNum, 10);
+    if (!Number.isNaN(whole)) {
+      cents = whole * 100;
+    }
+  }
+  return cents;
+}
+
+/**
+ * Parses Brazilian currency mentions (`R$ 50,00`, `R$\u00A01,00`, `BRL 1,00`, `10 reais`) into integer cents.
+ * Strips zero-width/invisible bypass characters before matching.
  * @param {string} text
  * @returns {Array<{ raw: string, cents: number }>}
  */
 function extractBrlMentions(text) {
   const results = [];
-  const re = /R\$\s*(\d+(?:[.,]\d{1,3})*(?:[.,]\d{1,2})?)/gi;
+  const normalizedText = String(text || '')
+    .replace(/[\u200B-\u200F\u2060\uFEFF\u00AD]/g, '')
+    .replace(/\u00A0/g, ' ');
+  const re =
+    /(?:(?:R\s*\$|BRL)\s*(\d+(?:[.,]\d{1,3})*(?:[.,]\d{1,2})?)|(\d+(?:[.,]\d{1,3})*(?:[.,]\d{1,2})?)\s*(?:reais|real)\b)/gi;
   let match;
 
-  while ((match = re.exec(String(text || ''))) !== null) {
-    const rawNum = match[1];
-    let cents = null;
-
-    if (rawNum.includes(',')) {
-      const cleaned = rawNum.replace(/\./g, '');
-      const [wholeStr, decStr = ''] = cleaned.split(',');
-      const whole = parseInt(wholeStr, 10);
-      const dec = parseInt(decStr.padEnd(2, '0').slice(0, 2), 10);
-      if (!Number.isNaN(whole) && !Number.isNaN(dec)) {
-        cents = whole * 100 + dec;
-      }
-    } else if (rawNum.includes('.')) {
-      const parts = rawNum.split('.');
-      const last = parts[parts.length - 1];
-      if (last.length <= 2) {
-        const whole = parseInt(parts.slice(0, -1).join(''), 10);
-        const dec = parseInt(last.padEnd(2, '0'), 10);
-        if (!Number.isNaN(whole) && !Number.isNaN(dec)) {
-          cents = whole * 100 + dec;
-        }
-      } else {
-        const whole = parseInt(parts.join(''), 10);
-        if (!Number.isNaN(whole)) {
-          cents = whole * 100;
-        }
-      }
-    } else {
-      const whole = parseInt(rawNum, 10);
-      if (!Number.isNaN(whole)) {
-        cents = whole * 100;
-      }
-    }
-
+  while ((match = re.exec(normalizedText)) !== null) {
+    const rawNum = match[1] || match[2];
+    const cents = rawNum ? parseAmountToCents(rawNum) : null;
     if (cents !== null) {
       results.push({ raw: match[0], cents });
     }
@@ -75,7 +171,9 @@ function extractBrlMentions(text) {
 }
 
 /**
- * Collects all authoritative prices (in integer cents) from catalog items and executed tool results.
+ * Collects all authoritative prices (in integer cents) from catalog items and executed tool results,
+ * including promotional/effective prices, quote/order totals, splits, installments, change, and
+ * `allowedWhitelistCents` returned by `quote_order`/`create_order` (including `MISSING_CHECKOUT_FIELDS`).
  * @param {Array<Record<string, any>>} catalogItems
  * @param {Array<Record<string, any>>} toolResults
  * @returns {Set<number>}
@@ -84,34 +182,53 @@ function collectAllowedCents(catalogItems = [], toolResults = []) {
   const allowed = new Set();
 
   for (const item of catalogItems) {
-    if (item && Number.isInteger(Number(item.price_cents))) {
-      allowed.add(Number(item.price_cents));
+    if (!item || typeof item !== 'object') continue;
+    addCentsIfValid(allowed, item.price_cents);
+    if (item.promo_price_cents !== null && item.promo_price_cents !== undefined && Number(item.promo_price_cents) > 0) {
+      addCentsIfValid(allowed, item.promo_price_cents);
     }
+    addCentsIfValid(allowed, item.effective_price_cents);
   }
 
   for (const tr of toolResults) {
     const res = tr?.result;
     if (!res || typeof res !== 'object') continue;
+
     const candidates = [
       res.price_cents,
+      res.promo_price_cents,
+      res.effective_price_cents,
       res.price_cents_snapshot,
+      res.subtotal_cents,
       res.total_cents,
+      res.cash_tendered_cents,
+      res.change_due_cents,
       res.appointment?.price_cents_snapshot,
+      res.order?.subtotal_cents,
       res.order?.total_cents,
+      res.order?.cash_tendered_cents,
+      res.order?.change_due_cents,
       res.item?.price_cents,
+      res.item?.promo_price_cents,
+      res.item?.effective_price_cents,
+      res.details?.totalCents,
+      res.details?.requiredCashCents,
     ];
     for (const c of candidates) {
-      if (c !== undefined && c !== null && Number.isInteger(Number(c))) {
-        allowed.add(Number(c));
-      }
+      addCentsIfValid(allowed, c);
     }
-    const items = res.items || res.order?.items || [];
-    if (Array.isArray(items)) {
-      for (const it of items) {
-        if (it?.price_cents !== undefined) allowed.add(Number(it.price_cents));
-        if (it?.subtotal_cents !== undefined) allowed.add(Number(it.subtotal_cents));
-      }
-    }
+
+    addWhitelistArray(allowed, res.allowedWhitelistCents);
+    addWhitelistArray(allowed, res.details?.allowedWhitelistCents);
+    addWhitelistArray(allowed, res.payment_preview?.allowedWhitelistCents);
+
+    addItemListCents(allowed, res.items);
+    addItemListCents(allowed, res.order?.items);
+    addItemListCents(allowed, res.details?.itemsSnapshot);
+
+    addSplitListCents(allowed, res.splits);
+    addSplitListCents(allowed, res.order?.payment_splits);
+    addSplitListCents(allowed, res.payment_preview?.splits);
   }
 
   return allowed;
@@ -146,7 +263,9 @@ function detectConfirmationClaim(text) {
 
 /**
  * Programmatically builds an immutable receipt block from a persisted SQLite record.
- * @param {{ type: 'appointment' | 'order', record: Record<string, any> }} commit
+ * Preserves all original baseline lines (`Código:`, `Cliente:`, `Itens:`, `Total:`, `Status:`)
+ * while appending Doc 02 checkout details when present.
+ * @param {{ type: 'appointment' | 'order', record: Record<string, any>, storefrontConfig?: Record<string, any> | null }} commit
  * @returns {string}
  */
 function formatDeterministicReceipt(commit) {
@@ -172,15 +291,89 @@ function formatDeterministicReceipt(commit) {
       (it) =>
         `- ${it.qty}x ${it.name} (${formatPriceCents(it.price_cents)}) = ${formatPriceCents(it.subtotal_cents ?? it.price_cents * it.qty)}`
     );
-    return [
+
+    const lines = [
       '[COMPROVANTE OFICIAL DE PEDIDO]',
       `Código: ${o.id}`,
       `Cliente: ${o.client_name}`,
-      'Itens:',
-      ...itemLines,
-      `Total: ${formatPriceCents(o.total_cents)}`,
-      `Status: ${o.status}`,
-    ].join('\n');
+    ];
+
+    const originLabel = formatOriginLabel(o.origin);
+    if (originLabel) {
+      lines.push(`Origem: ${originLabel}`);
+    }
+
+    lines.push('Itens:');
+    lines.push(...itemLines);
+
+    if (o.subtotal_cents !== undefined && o.subtotal_cents !== null) {
+      lines.push(`Subtotal dos Produtos: ${formatPriceCents(o.subtotal_cents)}`);
+    }
+    lines.push(`Total: ${formatPriceCents(o.total_cents)}`);
+
+    const deliveryLabel = formatDeliveryLabel(o.delivery_type);
+    const isDelivery = String(o.delivery_type || '').toUpperCase() === 'DELIVERY';
+    if (deliveryLabel) {
+      lines.push(`Modalidade: ${deliveryLabel}`);
+    }
+    if (isDelivery) {
+      if (o.address) {
+        lines.push(`Endereço: ${o.address}`);
+      }
+      lines.push('Taxa de entrega: A combinar com a loja');
+    }
+
+    const splits = Array.isArray(o.payment_splits) ? o.payment_splits : [];
+    if (splits.length > 0) {
+      lines.push(`Pagamento: ${formatSplitsLabel(splits)}`);
+    } else if (o.payment_method) {
+      lines.push(`Pagamento: ${formatLegacyPaymentMethod(o.payment_method)}`);
+    }
+
+    const hasChangeDue =
+      o.change_due_cents !== null &&
+      o.change_due_cents !== undefined &&
+      Number(o.change_due_cents) > 0 &&
+      o.cash_tendered_cents !== null &&
+      o.cash_tendered_cents !== undefined;
+
+    if (hasChangeDue) {
+      lines.push(
+        `Troco: Para ${formatPriceCents(o.cash_tendered_cents)} -> levar ${formatPriceCents(o.change_due_cents)}`
+      );
+      if (isDelivery) {
+        lines.push(
+          '*(Troco calculado sobre o valor dos produtos; eventual taxa de entrega é combinada à parte).*'
+        );
+      }
+    }
+
+    const hasPixPayment =
+      splits.some((s) => String(s?.method || '').toUpperCase() === 'PIX') ||
+      String(o.payment_method || '').toUpperCase() === 'PIX';
+    const pixKey =
+      commit.storefrontConfig?.pix_key || o.checkout_metadata?.pixKey || null;
+    const pixKeyType =
+      commit.storefrontConfig?.pix_key_type || o.checkout_metadata?.pixKeyType || null;
+    if (hasPixPayment && pixKey) {
+      lines.push(
+        `Chave Pix da loja: ${pixKey}${pixKeyType ? ` (${pixKeyType})` : ''}`
+      );
+    }
+
+    if (o.notes) {
+      lines.push(`Observações: ${o.notes}`);
+    }
+
+    lines.push(`Status: ${o.status}`);
+
+    if (o.after_hours_flag === true || Number(o.after_hours_flag) === 1) {
+      lines.push(
+        `Aviso de Horário: Nossa loja física está fechada no momento. Seu pedido foi registrado e será atendido pela equipe a partir de ${o.next_open_label || 'nosso próximo expediente'}.`
+      );
+    }
+
+    return lines.join('\n');
   }
 
   return '';
@@ -189,7 +382,7 @@ function formatDeterministicReceipt(commit) {
 /**
  * Elo 3 post-LLM guard (< 2ms):
  * 1. Blocks phantom booking/order confirmations without a persisted SQLite COMMIT.
- * 2. Intercepts hallucinated `R$` monetary values against authoritative SQLite prices.
+ * 2. Intercepts hallucinated `R$` monetary values against authoritative SQLite prices & checkout splits.
  * 3. Appends an immutable deterministic receipt for every committed transaction.
  */
 class AtomicOutputGuard {
@@ -220,7 +413,7 @@ class AtomicOutputGuard {
    *   text: string,
    *   catalogItems?: Array<Record<string, any>>,
    *   toolResults?: Array<Record<string, any>>,
-   *   committedTransactions?: Array<{ type: 'appointment' | 'order', toolName: string, record: Record<string, any> }>
+   *   committedTransactions?: Array<{ type: 'appointment' | 'order', toolName: string, record: Record<string, any>, storefrontConfig?: Record<string, any> | null }>
    * }} params
    */
   validate({
@@ -339,7 +532,7 @@ class AtomicOutputGuard {
       }
     }
 
-    // 2. Price Lock (R$ extraction vs authoritative SQLite catalog/tool cents)
+    // 3. Price Lock (R$ extraction vs authoritative SQLite catalog/tool/split cents)
     const mentionedPrices = extractBrlMentions(rawText);
     const allowedCents = collectAllowedCents(catalogItems, toolResults);
     if (mentionedPrices.length > 0 && allowedCents.size > 0) {
@@ -360,7 +553,7 @@ class AtomicOutputGuard {
       }
     }
 
-    // 3. Deterministic Receipt Attachment
+    // 4. Deterministic Receipt Attachment
     let finalText = rawText;
     if (receipts.length > 0) {
       const receiptBlock = receipts.join('\n\n');
@@ -380,12 +573,14 @@ class AtomicOutputGuard {
 }
 
 AtomicOutputGuard.extractBrlMentions = extractBrlMentions;
+AtomicOutputGuard.collectAllowedCents = collectAllowedCents;
 AtomicOutputGuard.detectConfirmationClaim = detectConfirmationClaim;
 AtomicOutputGuard.formatDeterministicReceipt = formatDeterministicReceipt;
 
 module.exports = {
   AtomicOutputGuard,
   extractBrlMentions,
+  collectAllowedCents,
   detectConfirmationClaim,
   formatDeterministicReceipt,
 };

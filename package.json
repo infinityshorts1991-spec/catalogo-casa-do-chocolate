@@ -6,7 +6,7 @@
   "main": "bin/start.js",
   "scripts": {
     "start": "node bin/start.js",
-    "test": "node --test tests/layer1_storage.test.js tests/layer2_domain.test.js tests/layer3_agent.test.js tests/layer4_messaging.test.js tests/layer5_gateway.test.js tests/layer6_offline_deploy.test.js",
+    "test": "node --test tests/layer1_storage.test.js tests/layer2_domain.test.js tests/layer3_agent.test.js tests/layer4_messaging.test.js tests/layer5_gateway.test.js tests/layer6_offline_deploy.test.js tests/layer7_multitenant_stress.test.js tests/layer8_security_race_toctou.test.js tests/layer9_storefront_checkout.test.js tests/layer10_redteam_adversarial.test.js tests/layer11_adherence_promise_vs_delivery.test.js",
     "build:web": "node scripts/build_web.js",
     "verify": "node scripts/verify.js"
   },

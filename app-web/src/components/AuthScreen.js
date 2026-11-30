@@ -2,6 +2,15 @@
 
 const { icon } = require('./Icons');
 
+function escapeHtml(value) {
+  return String(value ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
 /**
  * Full-screen Dark Cyber Neon login & registration overlay (`#welcomeScreen` equivalent).
  * Blocks access to the operational panel until authenticated.
@@ -21,19 +30,19 @@ class AuthScreen {
    */
   render(state = {}) {
     const isRegister = state.mode === 'register';
-    const apiBaseUrl = String(state.apiBaseUrl || '').replace(/"/g, '&quot;');
+    const apiBaseUrl = escapeHtml(state.apiBaseUrl || '');
     const openServerAttr = state.showServerConfig ? ' open' : '';
     const errorHtml = state.error
-      ? `<p class="auth-feedback error" data-auth-error="true">${state.error}</p>`
+      ? `<p class="auth-feedback error" data-auth-error="true">${escapeHtml(state.error)}</p>`
       : '';
     const msgHtml = state.message
-      ? `<p class="auth-feedback success" data-auth-message="true">${state.message}</p>`
+      ? `<p class="auth-feedback success" data-auth-message="true">${escapeHtml(state.message)}</p>`
       : '';
 
     return [
       `<div class="welcome-screen" data-auth-screen="true">`,
       `  <div class="welcome-card glass-cyber">`,
-      `    <img src="${this.brandLogoUrl}" alt="AUTON.MAX" class="clean-brand-logo" onerror="this.style.display='none'" />`,
+      `    <img src="${escapeHtml(this.brandLogoUrl)}" alt="AUTON.MAX" class="clean-brand-logo" onerror="this.style.display='none'" />`,
       `    <h1 class="welcome-title">Bem-vindo ao <span class="cyber-accent">AUTON.MAX</span></h1>`,
       `    <p class="welcome-subtitle">Atendente para o seu negócio</p>`,
       `    <form class="welcome-form" data-auth-form="true">`,

@@ -117,6 +117,22 @@ function initBrowserApp() {
     catalogFormOpen: false,
     catalogEditingItem: null,
     catalogFormError: '',
+    catalogPendingPhotoDataUrl: null,
+    catalogPhotoRemoved: false,
+    sfTab: 'overview',
+    sfConfig: null,
+    sfDashboard: null,
+    sfCategories: [],
+    sfDateFrom: '',
+    sfDateTo: '',
+    sfCatFormOpen: false,
+    sfEditingCat: null,
+    sfCatError: '',
+    sfFeedback: null,
+    sfPendingLogoDataUrl: null,
+    sfPendingCoverDataUrl: null,
+    sfLogoRemoved: false,
+    sfCoverRemoved: false,
     appointments: [],
     orders: [],
     conversations: [],
@@ -338,13 +354,121 @@ function initBrowserApp() {
     ui.render({
       catalog: {
         items: state.catalogItems,
+        categories: state.sfCategories,
         filterType: state.catalogFilter,
         searchQuery: state.catalogSearch,
         formOpen: state.catalogFormOpen,
         editingItem: state.catalogEditingItem,
         formError: state.catalogFormError,
+        pendingPhotoPreview: state.catalogPendingPhotoDataUrl,
+        photoRemoved: state.catalogPhotoRemoved,
       },
     });
+  }
+
+  function renderStorefrontState() {
+    const publicUrl =
+      state.sfDashboard?.publicUrl || state.sfConfig?.publicUrl || '';
+    const qrDataUrl =
+      publicUrl && typeof ui.ports?.generateQrSvgDataUrl === 'function'
+        ? ui.ports.generateQrSvgDataUrl(publicUrl)
+        : '';
+    const effectiveConfig = state.sfConfig
+      ? {
+          ...state.sfConfig,
+          logo_url: state.sfLogoRemoved ? null : state.sfConfig.logo_url,
+          cover_url: state.sfCoverRemoved ? null : state.sfConfig.cover_url,
+        }
+      : null;
+
+    ui.render({
+      storefront: {
+        activeTab: state.sfTab,
+        config: effectiveConfig,
+        dashboard: state.sfDashboard,
+        categories: state.sfCategories,
+        dateFrom: state.sfDateFrom,
+        dateTo: state.sfDateTo,
+        categoryFormOpen: state.sfCatFormOpen,
+        editingCategory: state.sfEditingCat,
+        categoryError: state.sfCatError,
+        feedback: state.sfFeedback,
+        pendingLogoPreview: state.sfPendingLogoDataUrl,
+        pendingCoverPreview: state.sfPendingCoverDataUrl,
+        qrDataUrl,
+        defaultColorPrimary: '#4a2511',
+        defaultColorAccent: '#d97706',
+        catalog: {
+          items: state.catalogItems,
+          categories: state.sfCategories,
+          filterType: state.catalogFilter,
+          searchQuery: state.catalogSearch,
+          formOpen: state.catalogFormOpen,
+          editingItem: state.catalogEditingItem,
+          formError: state.catalogFormError,
+          pendingPhotoPreview: state.catalogPendingPhotoDataUrl,
+          photoRemoved: state.catalogPhotoRemoved,
+        },
+      },
+    });
+  }
+
+  function renderCurrentCatalogOrStorefront() {
+    if (ui.activeView === 'storefront') {
+      renderStorefrontState();
+    } else {
+      renderCatalogState();
+    }
+  }
+
+  function syncCatalogFormDraft() {
+    const form = root.querySelector('[data-catalog-form]');
+    if (!form) return;
+    const fd = new FormData(form);
+    const prev = state.catalogEditingItem || {};
+    const priceCents = parsePriceBrlToCents(fd.get('priceBrl'));
+    const rawPromo = String(fd.get('promoPriceBrl') || '').trim();
+    const promoPriceCents = rawPromo ? parsePriceBrlToCents(rawPromo) : null;
+    const trackStock = Boolean(form.querySelector('[data-catalog-stock-toggle]')?.checked);
+    state.catalogEditingItem = {
+      ...prev,
+      id: String(fd.get('itemId') || prev.id || '').trim(),
+      name: String(fd.get('name') || ''),
+      type: String(fd.get('type') || prev.type || 'PRODUCT').toUpperCase(),
+      priceCents: Number.isFinite(priceCents) ? priceCents : prev.priceCents ?? 0,
+      promoPriceCents: Number.isFinite(promoPriceCents) ? promoPriceCents : null,
+      durationMinutes: Number(fd.get('durationMinutes') || prev.durationMinutes || 30),
+      categoryId: String(fd.get('categoryId') || '') || null,
+      category: String(fd.get('category') || ''),
+      sku: String(fd.get('sku') || ''),
+      brand: String(fd.get('brand') || ''),
+      description: String(fd.get('description') || ''),
+      trackStock,
+      stockQuantity: trackStock ? Number(fd.get('stockQuantity') || 0) : null,
+    };
+  }
+
+  function syncSfSettingsDraft() {
+    const form = root.querySelector('[data-sf-settings-form]');
+    if (!form || !state.sfConfig) return;
+    const fd = new FormData(form);
+    state.sfConfig = {
+      ...state.sfConfig,
+      slug: String(fd.get('slug') || state.sfConfig.slug || ''),
+      title: String(fd.get('title') || state.sfConfig.title || ''),
+      store_emoji: String(fd.get('storeEmoji') || state.sfConfig.store_emoji || ''),
+      subtitle: String(fd.get('subtitle') || ''),
+      hero_text: String(fd.get('heroText') || ''),
+      color_primary: String(fd.get('colorPrimary') || state.sfConfig.color_primary || ''),
+      color_accent: String(fd.get('colorAccent') || state.sfConfig.color_accent || ''),
+      whatsapp_override: String(fd.get('whatsappOverride') || ''),
+      phone: String(fd.get('phone') || ''),
+      pix_key_type: String(fd.get('pixKeyType') || ''),
+      pix_key: String(fd.get('pixKey') || ''),
+      max_credit_installments: Number(fd.get('maxCreditInstallments') || 1),
+      contact_info: String(fd.get('contactInfo') || ''),
+      footer_text: String(fd.get('footerText') || ''),
+    };
   }
 
   function renderConversationsState() {
@@ -388,14 +512,8 @@ function initBrowserApp() {
       if (ui.activeView === 'channel') {
         ui.render({ channel: qrData });
       } else if (ui.activeView === 'dashboard') {
-        ui.render({
-          dashboard: {
-            partner: state.partner,
-            catalog: state.catalogItems,
-            waStatus: state.waModalData.status,
-            aiTestResult: state.aiTestResult,
-          },
-        });
+        state.waStatus = state.waModalData.status;
+        renderDashboardLocal();
       }
 
       if (
@@ -422,6 +540,19 @@ function initBrowserApp() {
     state.partner = null;
     state.sessionKey = null;
     state.catalogItems = [];
+    state.catalogPendingPhotoDataUrl = null;
+    state.catalogPhotoRemoved = false;
+    state.sfConfig = null;
+    state.sfDashboard = null;
+    state.sfCategories = [];
+    state.sfCatFormOpen = false;
+    state.sfEditingCat = null;
+    state.sfCatError = '';
+    state.sfFeedback = null;
+    state.sfPendingLogoDataUrl = null;
+    state.sfPendingCoverDataUrl = null;
+    state.sfLogoRemoved = false;
+    state.sfCoverRemoved = false;
     state.appointments = [];
     state.orders = [];
     state.conversations = [];
@@ -443,15 +574,17 @@ function initBrowserApp() {
 
     try {
       if (ui.activeView === 'dashboard') {
-        const [config, catalog, appts, orders, sessions] = await Promise.all([
+        const [config, catalog, appts, orders, sessions, sfDash] = await Promise.all([
           apiFetch(`/api/v1/partners/${pid}/config`).catch(() => state.partner),
           apiFetch(`/api/v1/partners/${pid}/catalog`).catch(() => state.catalogItems),
           apiFetch(`/api/v1/partners/${pid}/appointments`).catch(() => []),
           apiFetch(`/api/v1/partners/${pid}/orders`).catch(() => []),
           apiFetch('/api/v1/channels/sessions').catch(() => []),
+          apiFetch(`/api/v1/partners/${pid}/storefront/dashboard`).catch(() => state.sfDashboard),
         ]);
         if (config) state.partner = { ...state.partner, ...config };
         state.catalogItems = Array.isArray(catalog) ? catalog : [];
+        if (sfDash) state.sfDashboard = sfDash;
         const apptsList = Array.isArray(appts) ? appts : [];
         const ordersList = Array.isArray(orders) ? orders : [];
         state.appointments = apptsList;
@@ -476,9 +609,30 @@ function initBrowserApp() {
 
         await persistLocalSnapshot();
         renderDashboardLocal();
-      } else if (ui.activeView === 'catalog') {
-        const items = await apiFetch(`/api/v1/partners/${pid}/catalog`).catch(() => state.catalogItems);
+      } else if (ui.activeView === 'storefront') {
+        const qs = new URLSearchParams();
+        if (state.sfDateFrom) qs.set('dateFrom', state.sfDateFrom);
+        if (state.sfDateTo) qs.set('dateTo', state.sfDateTo);
+        const dashSuffix = qs.toString() ? `?${qs.toString()}` : '';
+        const [sfCfg, sfDash, sfCats, items] = await Promise.all([
+          apiFetch(`/api/v1/partners/${pid}/storefront/config`).catch(() => state.sfConfig),
+          apiFetch(`/api/v1/partners/${pid}/storefront/dashboard${dashSuffix}`).catch(() => state.sfDashboard),
+          apiFetch(`/api/v1/partners/${pid}/storefront/categories`).catch(() => state.sfCategories),
+          apiFetch(`/api/v1/partners/${pid}/catalog`).catch(() => state.catalogItems),
+        ]);
+        if (sfCfg) state.sfConfig = sfCfg;
+        if (sfDash) state.sfDashboard = sfDash;
+        state.sfCategories = Array.isArray(sfCats) ? sfCats : [];
         state.catalogItems = Array.isArray(items) ? items : [];
+        await persistLocalSnapshot();
+        renderStorefrontState();
+      } else if (ui.activeView === 'catalog') {
+        const [items, sfCats] = await Promise.all([
+          apiFetch(`/api/v1/partners/${pid}/catalog`).catch(() => state.catalogItems),
+          apiFetch(`/api/v1/partners/${pid}/storefront/categories`).catch(() => state.sfCategories),
+        ]);
+        state.catalogItems = Array.isArray(items) ? items : [];
+        state.sfCategories = Array.isArray(sfCats) ? sfCats : [];
         await persistLocalSnapshot();
         renderCatalogState();
       } else if (ui.activeView === 'appointments') {
@@ -577,6 +731,7 @@ function initBrowserApp() {
       dashboard: {
         partner: state.partner,
         catalog: state.catalogItems,
+        storefrontSummary: state.sfDashboard,
         appointmentsCount: state.appointmentsCount,
         appointmentsTodayCount: state.appointmentsTodayCount,
         ordersCount: state.ordersCount,
@@ -591,12 +746,38 @@ function initBrowserApp() {
     });
   }
 
+  function readWeeklyHoursFromDom() {
+    const useWeeklyEl = root.querySelector('[data-wh-use-weekly]');
+    if (!useWeeklyEl || !useWeeklyEl.checked) return null;
+    const weekly = [];
+    root.querySelectorAll('[data-wh-weekly-editor] .wh-day-row[data-wh-day]').forEach((rowEl) => {
+      const dayOfWeek = Number(rowEl.getAttribute('data-wh-day'));
+      const enabled = Boolean(rowEl.querySelector('[data-wh-field="enabled"]')?.checked);
+      const open = rowEl.querySelector('[data-wh-field="open"]')?.value || '09:00';
+      const close = rowEl.querySelector('[data-wh-field="close"]')?.value || '18:00';
+      weekly.push({
+        dayOfWeek,
+        open,
+        close,
+        closed: !enabled,
+      });
+    });
+    return weekly;
+  }
+
   function syncPmeFieldsIntoState() {
     if (!state.partner) return;
     root.querySelectorAll('[data-pme-field]').forEach((el) => {
       const key = el.getAttribute('data-pme-field');
       if (key) state.partner[key] = el.value;
     });
+    const weekly = readWeeklyHoursFromDom();
+    if (weekly) {
+      state.partner.workingHours = {
+        weekly,
+        notes: typeof state.partner.workingHours === 'string' ? state.partner.workingHours : '',
+      };
+    }
     const diffEl = root.querySelector('[data-specialize-field="differentiators"]');
     if (diffEl) {
       state.specializeDifferentiators = diffEl.value || '';
@@ -610,6 +791,13 @@ function initBrowserApp() {
       const key = el.getAttribute('data-pme-field');
       if (key) patch[key] = el.value;
     });
+    const weekly = readWeeklyHoursFromDom();
+    if (weekly) {
+      patch.workingHours = {
+        weekly,
+        notes: typeof patch.workingHours === 'string' ? patch.workingHours : '',
+      };
+    }
     const activeToggle = root.querySelector('[data-action="toggle-partner-active"]');
     const isActive = activeToggle
       ? Boolean(activeToggle.checked)
@@ -719,7 +907,7 @@ function initBrowserApp() {
     }
     if (ev.target?.matches?.('[data-catalog-search]')) {
       state.catalogSearch = ev.target.value || '';
-      renderCatalogState();
+      renderCurrentCatalogOrStorefront();
       const input = root.querySelector('[data-catalog-search]');
       if (input) {
         input.focus();
@@ -729,6 +917,23 @@ function initBrowserApp() {
   });
 
   root.addEventListener('change', async (ev) => {
+    if (ev.target?.matches?.('[data-wh-field]')) {
+      const useWeeklyEl = root.querySelector('[data-wh-use-weekly]');
+      if (useWeeklyEl) useWeeklyEl.checked = true;
+      const rowEl = ev.target.closest('[data-wh-day]');
+      if (rowEl && ev.target.getAttribute('data-wh-field') === 'enabled') {
+        const enabled = Boolean(ev.target.checked);
+        const openEl = rowEl.querySelector('[data-wh-field="open"]');
+        const closeEl = rowEl.querySelector('[data-wh-field="close"]');
+        const labelSpan = ev.target.closest('label')?.querySelector('span');
+        if (openEl) openEl.disabled = !enabled;
+        if (closeEl) closeEl.disabled = !enabled;
+        if (labelSpan) labelSpan.textContent = enabled ? 'Aberto' : 'Fechado';
+      }
+      syncPmeFieldsIntoState();
+      return;
+    }
+
     if (ev.target?.matches?.('[data-catalog-form] select[name="type"]')) {
       const form = ev.target.closest('[data-catalog-form]');
       const stockRow = form?.querySelector('[data-catalog-stock-row]');
@@ -756,8 +961,81 @@ function initBrowserApp() {
       return;
     }
 
+    if (ev.target?.matches?.('[data-catalog-photo-file]') && ev.target.files?.length) {
+      syncCatalogFormDraft();
+      const file = ev.target.files[0];
+      try {
+        const compressed = await ui.ports.compressImage(file, {
+          maxWidth: 1000,
+          maxHeight: 1000,
+          quality: 0.84,
+          allowSvg: false,
+        });
+        state.catalogPendingPhotoDataUrl = compressed.dataUrl;
+        state.catalogPhotoRemoved = false;
+        state.catalogFormError = '';
+      } catch (err) {
+        state.catalogFormError = err?.message || 'Falha ao processar imagem.';
+      }
+      ev.target.value = '';
+      renderCurrentCatalogOrStorefront();
+      return;
+    }
+
+    const sfMediaKind = ev.target?.getAttribute?.('data-sf-media-file');
+    if (sfMediaKind && ev.target.files?.length) {
+      syncSfSettingsDraft();
+      const file = ev.target.files[0];
+      try {
+        const compressed = await ui.ports.compressImage(file, {
+          maxWidth: sfMediaKind === 'cover' ? 1600 : 800,
+          maxHeight: sfMediaKind === 'cover' ? 900 : 800,
+          quality: 0.84,
+          allowSvg: sfMediaKind === 'logo',
+        });
+        if (sfMediaKind === 'logo') {
+          state.sfPendingLogoDataUrl = compressed.dataUrl;
+          state.sfLogoRemoved = false;
+        } else if (sfMediaKind === 'cover') {
+          state.sfPendingCoverDataUrl = compressed.dataUrl;
+          state.sfCoverRemoved = false;
+        }
+        state.sfFeedback = null;
+      } catch (err) {
+        state.sfFeedback = {
+          ok: false,
+          message: err?.message || 'Falha ao processar imagem.',
+        };
+      }
+      ev.target.value = '';
+      renderStorefrontState();
+      return;
+    }
+
     const pid = state.partner ? encodeURIComponent(state.partner.id || state.partner.partnerId) : null;
     if (!pid) return;
+
+    if (ev.target?.matches?.('[data-sf-action="toggle-publish"]')) {
+      const published = Boolean(ev.target.checked);
+      try {
+        const updated = await apiFetch(`/api/v1/partners/${pid}/storefront/config`, {
+          method: 'PUT',
+          body: JSON.stringify({ published }),
+        });
+        if (updated) state.sfConfig = updated;
+        state.sfFeedback = {
+          ok: true,
+          message: published ? 'Vitrine publicada e ativa!' : 'Vitrine ocultada (modo rascunho).',
+        };
+      } catch (err) {
+        state.sfFeedback = {
+          ok: false,
+          message: err?.message || 'Falha ao alterar publicação da vitrine.',
+        };
+      }
+      await hydrateActiveView();
+      return;
+    }
 
     if (ev.target?.matches?.('[data-action="toggle-partner-active"]')) {
       const active = Boolean(ev.target.checked);
@@ -830,6 +1108,8 @@ function initBrowserApp() {
       const fd = new FormData(ev.target);
       const itemId = String(fd.get('itemId') || '').trim();
       const priceCents = parsePriceBrlToCents(fd.get('priceBrl'));
+      const rawPromo = String(fd.get('promoPriceBrl') || '').trim();
+      const promoPriceCents = rawPromo ? parsePriceBrlToCents(rawPromo) : null;
       const rawDuration = Number(fd.get('durationMinutes'));
       const durationMinutes =
         Number.isInteger(rawDuration) && rawDuration > 0 ? rawDuration : 30;
@@ -840,13 +1120,20 @@ function initBrowserApp() {
       const stockQuantity = trackStock
         ? Math.max(0, Math.floor(Number(fd.get('stockQuantity') || 0)))
         : null;
+      const categoryId = String(fd.get('categoryId') || '').trim() || null;
+      const sku = String(fd.get('sku') || '').trim() || null;
+      const brand = String(fd.get('brand') || '').trim() || null;
       const payload = {
         name: String(fd.get('name') || '').trim(),
         type: itemType,
         itemType,
         priceCents,
+        promoPriceCents,
         durationMinutes,
+        categoryId,
         category: String(fd.get('category') || '').trim() || 'geral',
+        sku,
+        brand,
         description: String(fd.get('description') || '').trim(),
         trackStock,
         stockQuantity,
@@ -854,16 +1141,41 @@ function initBrowserApp() {
 
       if (!payload.name) {
         state.catalogFormError = 'Informe o nome do item.';
-        renderCatalogState();
+        renderCurrentCatalogOrStorefront();
         return;
       }
       if (!Number.isInteger(priceCents) || priceCents < 0) {
         state.catalogFormError = 'Informe um preço válido (ex: 35,00).';
-        renderCatalogState();
+        renderCurrentCatalogOrStorefront();
+        return;
+      }
+      if (rawPromo && (!Number.isInteger(promoPriceCents) || promoPriceCents <= 0 || promoPriceCents >= priceCents)) {
+        state.catalogFormError = 'Preço promocional deve ser positivo e menor que o preço base.';
+        renderCurrentCatalogOrStorefront();
         return;
       }
 
       try {
+        if (state.catalogPendingPhotoDataUrl) {
+          const uploadRes = await apiFetch(
+            `/api/v1/partners/${pid}/storefront/media/upload`,
+            {
+              method: 'POST',
+              body: JSON.stringify({
+                type: 'products',
+                dataUrl: state.catalogPendingPhotoDataUrl,
+              }),
+            }
+          );
+          payload.photoUrl = uploadRes.url;
+        } else if (state.catalogPhotoRemoved) {
+          payload.photoUrl = null;
+        } else if (state.catalogEditingItem) {
+          const prevPhoto =
+            state.catalogEditingItem.photoUrl ?? state.catalogEditingItem.photo_url ?? null;
+          if (prevPhoto !== undefined) payload.photoUrl = prevPhoto;
+        }
+
         if (itemId) {
           await apiFetch(`/api/v1/partners/${pid}/catalog/${encodeURIComponent(itemId)}`, {
             method: 'PUT',
@@ -878,6 +1190,11 @@ function initBrowserApp() {
         state.catalogFormOpen = false;
         state.catalogEditingItem = null;
         state.catalogFormError = '';
+        state.catalogPendingPhotoDataUrl = null;
+        state.catalogPhotoRemoved = false;
+        if (ui.activeView === 'storefront') {
+          state.sfFeedback = { ok: true, message: 'Item do catálogo salvo na vitrine!' };
+        }
         await hydrateActiveView();
       } catch (err) {
         const isOffline = !ui.ports.network.isOnline() || err instanceof TypeError;
@@ -890,11 +1207,123 @@ function initBrowserApp() {
           state.catalogFormOpen = false;
           state.catalogEditingItem = null;
           state.catalogFormError = '';
-          renderCatalogState();
+          state.catalogPendingPhotoDataUrl = null;
+          state.catalogPhotoRemoved = false;
+          renderCurrentCatalogOrStorefront();
         } else {
           state.catalogFormError = err?.message || 'Não foi possível salvar o item.';
-          renderCatalogState();
+          renderCurrentCatalogOrStorefront();
         }
+      }
+      return;
+    }
+
+    if (ev.target?.matches?.('[data-sf-category-form]')) {
+      ev.preventDefault();
+      state.sfCatError = '';
+      const fd = new FormData(ev.target);
+      const categoryId = String(fd.get('categoryId') || '').trim();
+      const payload = {
+        name: String(fd.get('name') || '').trim(),
+        description: String(fd.get('description') || '').trim(),
+        sortOrder: Number(fd.get('sortOrder') || 0),
+        active: Number(fd.get('active') ?? 1) === 1,
+      };
+      if (!payload.name) {
+        state.sfCatError = 'Informe o nome da categoria.';
+        renderStorefrontState();
+        return;
+      }
+      try {
+        if (categoryId) {
+          await apiFetch(
+            `/api/v1/partners/${pid}/storefront/categories/${encodeURIComponent(categoryId)}`,
+            { method: 'PUT', body: JSON.stringify(payload) }
+          );
+        } else {
+          await apiFetch(`/api/v1/partners/${pid}/storefront/categories`, {
+            method: 'POST',
+            body: JSON.stringify(payload),
+          });
+        }
+        state.sfCatFormOpen = false;
+        state.sfEditingCat = null;
+        state.sfCatError = '';
+        state.sfFeedback = { ok: true, message: 'Categoria salva com sucesso!' };
+        await hydrateActiveView();
+      } catch (err) {
+        state.sfCatError = err?.message || 'Não foi possível salvar a categoria.';
+        renderStorefrontState();
+      }
+      return;
+    }
+
+    if (ev.target?.matches?.('[data-sf-settings-form]')) {
+      ev.preventDefault();
+      const fd = new FormData(ev.target);
+      try {
+        if (state.sfPendingLogoDataUrl) {
+          await apiFetch(`/api/v1/partners/${pid}/storefront/media/upload`, {
+            method: 'POST',
+            body: JSON.stringify({ type: 'logo', dataUrl: state.sfPendingLogoDataUrl }),
+          });
+        } else if (state.sfLogoRemoved) {
+          await apiFetch(`/api/v1/partners/${pid}/storefront/media/logo`, {
+            method: 'DELETE',
+          });
+        }
+
+        if (state.sfPendingCoverDataUrl) {
+          await apiFetch(`/api/v1/partners/${pid}/storefront/media/upload`, {
+            method: 'POST',
+            body: JSON.stringify({ type: 'cover', dataUrl: state.sfPendingCoverDataUrl }),
+          });
+        } else if (state.sfCoverRemoved) {
+          await apiFetch(`/api/v1/partners/${pid}/storefront/media/cover`, {
+            method: 'DELETE',
+          });
+        }
+
+        const patch = {
+          slug: String(fd.get('slug') || '').trim().toLowerCase(),
+          title: String(fd.get('title') || '').trim(),
+          storeEmoji: String(fd.get('storeEmoji') || '').trim() || '🛍️',
+          subtitle: String(fd.get('subtitle') || ''),
+          heroText: String(fd.get('heroText') || ''),
+          colorPrimary: String(fd.get('colorPrimary') || '').trim(),
+          colorAccent: String(fd.get('colorAccent') || '').trim(),
+          whatsappOverride: String(fd.get('whatsappOverride') || '').trim() || null,
+          phone: String(fd.get('phone') || '').trim(),
+          pixKeyType: String(fd.get('pixKeyType') || '').trim() || null,
+          pixKey: String(fd.get('pixKey') || '').trim() || null,
+          maxCreditInstallments: Math.max(
+            1,
+            Math.min(24, Math.floor(Number(fd.get('maxCreditInstallments') || 1)))
+          ),
+          contactInfo: String(fd.get('contactInfo') || ''),
+          footerText: String(fd.get('footerText') || ''),
+        };
+
+        const updated = await apiFetch(`/api/v1/partners/${pid}/storefront/config`, {
+          method: 'PUT',
+          body: JSON.stringify(patch),
+        });
+        if (updated) state.sfConfig = updated;
+        state.sfPendingLogoDataUrl = null;
+        state.sfPendingCoverDataUrl = null;
+        state.sfLogoRemoved = false;
+        state.sfCoverRemoved = false;
+        state.sfFeedback = {
+          ok: true,
+          message: 'Configurações da vitrine salvas com sucesso!',
+        };
+        await hydrateActiveView();
+      } catch (err) {
+        state.sfFeedback = {
+          ok: false,
+          message: err?.message || 'Erro ao salvar configurações da vitrine.',
+        };
+        renderStorefrontState();
       }
       return;
     }
@@ -933,11 +1362,36 @@ function initBrowserApp() {
       return;
     }
 
+    const sfTabBtn = ev.target.closest('[data-sf-tab]');
+    if (sfTabBtn) {
+      state.sfTab = sfTabBtn.getAttribute('data-sf-tab') || 'overview';
+      state.sfFeedback = null;
+      state.catalogFormOpen = false;
+      state.catalogEditingItem = null;
+      state.catalogPendingPhotoDataUrl = null;
+      state.catalogPhotoRemoved = false;
+      renderStorefrontState();
+      return;
+    }
+
+    const sfCatFilterBtn = ev.target.closest('[data-sf-catalog-filter]');
+    if (sfCatFilterBtn) {
+      state.catalogFilter = sfCatFilterBtn.getAttribute('data-sf-catalog-filter') || 'ALL';
+      state.catalogFormOpen = false;
+      state.catalogEditingItem = null;
+      state.catalogPendingPhotoDataUrl = null;
+      state.catalogPhotoRemoved = false;
+      renderStorefrontState();
+      return;
+    }
+
     const navCatalogBtn = ev.target.closest('[data-nav-catalog]');
     if (navCatalogBtn) {
       state.catalogFilter = navCatalogBtn.getAttribute('data-nav-catalog') || 'ALL';
       state.catalogFormOpen = false;
       state.catalogEditingItem = null;
+      state.catalogPendingPhotoDataUrl = null;
+      state.catalogPhotoRemoved = false;
       ui.navigate('catalog');
       await hydrateActiveView();
       return;
@@ -952,6 +1406,125 @@ function initBrowserApp() {
     }
 
     const pid = state.partner ? encodeURIComponent(state.partner.id || state.partner.partnerId) : null;
+
+    if (ev.target.closest('[data-catalog-remove-photo]')) {
+      syncCatalogFormDraft();
+      state.catalogPendingPhotoDataUrl = null;
+      state.catalogPhotoRemoved = true;
+      renderCurrentCatalogOrStorefront();
+      return;
+    }
+
+    const removeSfMedia = ev.target
+      .closest('[data-sf-remove-media]')
+      ?.getAttribute('data-sf-remove-media');
+    if (removeSfMedia) {
+      syncSfSettingsDraft();
+      if (removeSfMedia === 'logo') {
+        state.sfPendingLogoDataUrl = null;
+        state.sfLogoRemoved = true;
+      } else if (removeSfMedia === 'cover') {
+        state.sfPendingCoverDataUrl = null;
+        state.sfCoverRemoved = true;
+      }
+      renderStorefrontState();
+      return;
+    }
+
+    const sfCatAction = ev.target
+      .closest('[data-sf-cat-action]')
+      ?.getAttribute('data-sf-cat-action');
+    if (sfCatAction === 'open-form') {
+      state.sfCatFormOpen = true;
+      state.sfEditingCat = null;
+      state.sfCatError = '';
+      renderStorefrontState();
+      return;
+    }
+    if (sfCatAction === 'close-form') {
+      state.sfCatFormOpen = false;
+      state.sfEditingCat = null;
+      state.sfCatError = '';
+      renderStorefrontState();
+      return;
+    }
+
+    const sfCatEditId = ev.target
+      .closest('[data-sf-cat-edit]')
+      ?.getAttribute('data-sf-cat-edit');
+    if (sfCatEditId) {
+      state.sfEditingCat = state.sfCategories.find((c) => c.id === sfCatEditId) || null;
+      state.sfCatFormOpen = Boolean(state.sfEditingCat);
+      state.sfCatError = '';
+      renderStorefrontState();
+      return;
+    }
+
+    const sfCatDelId = ev.target
+      .closest('[data-sf-cat-delete]')
+      ?.getAttribute('data-sf-cat-delete');
+    if (sfCatDelId && pid) {
+      try {
+        await apiFetch(
+          `/api/v1/partners/${pid}/storefront/categories/${encodeURIComponent(sfCatDelId)}`,
+          { method: 'DELETE' }
+        );
+        state.sfFeedback = { ok: true, message: 'Categoria removida.' };
+        await hydrateActiveView();
+      } catch (err) {
+        state.sfFeedback = { ok: false, message: err?.message || 'Erro ao remover categoria.' };
+        renderStorefrontState();
+      }
+      return;
+    }
+
+    const sfAction = ev.target
+      .closest('[data-sf-action]')
+      ?.getAttribute('data-sf-action');
+    if (sfAction && pid) {
+      if (sfAction === 'copy-link') {
+        const url = state.sfDashboard?.publicUrl || state.sfConfig?.publicUrl || '';
+        if (url) {
+          await ui.ports.clipboard.copy(url);
+          state.sfFeedback = { ok: true, message: 'Link da vitrine copiado!' };
+        } else {
+          state.sfFeedback = { ok: false, message: 'Salve o slug da loja primeiro.' };
+        }
+        renderStorefrontState();
+        return;
+      }
+      if (sfAction === 'save-holiday') {
+        const manualClosedOverride = Boolean(
+          root.querySelector('[data-sf-holiday-toggle]')?.checked
+        );
+        const manualClosedReason =
+          String(root.querySelector('[data-sf-holiday-reason]')?.value || '').trim() || null;
+        try {
+          const updated = await apiFetch(`/api/v1/partners/${pid}/storefront/config`, {
+            method: 'PUT',
+            body: JSON.stringify({ manualClosedOverride, manualClosedReason }),
+          });
+          if (updated) state.sfConfig = updated;
+          state.sfFeedback = {
+            ok: true,
+            message: manualClosedOverride
+              ? 'Modo Feriado ativado (vitrine continua aceitando pedidos 24h via WhatsApp).'
+              : 'Loja física reaberta no expediente normal!',
+          };
+          await hydrateActiveView();
+        } catch (err) {
+          state.sfFeedback = { ok: false, message: err?.message || 'Erro ao atualizar feriado.' };
+          renderStorefrontState();
+        }
+        return;
+      }
+      if (sfAction === 'refresh-dashboard') {
+        state.sfDateFrom = root.querySelector('[data-sf-date-from]')?.value || '';
+        state.sfDateTo = root.querySelector('[data-sf-date-to]')?.value || '';
+        await hydrateActiveView();
+        return;
+      }
+    }
 
     const removePdfIdx = ev.target.closest('[data-remove-pdf]')?.getAttribute('data-remove-pdf');
     if (removePdfIdx !== undefined && removePdfIdx !== null && state.partner) {
@@ -977,13 +1550,34 @@ function initBrowserApp() {
     if (catAction === 'open-form') {
       state.catalogFormOpen = true;
       state.catalogEditingItem = null;
-      renderCatalogState();
+      state.catalogFormError = '';
+      state.catalogPendingPhotoDataUrl = null;
+      state.catalogPhotoRemoved = false;
+      renderCurrentCatalogOrStorefront();
       return;
     }
     if (catAction === 'close-form') {
       state.catalogFormOpen = false;
       state.catalogEditingItem = null;
-      renderCatalogState();
+      state.catalogFormError = '';
+      state.catalogPendingPhotoDataUrl = null;
+      state.catalogPhotoRemoved = false;
+      renderCurrentCatalogOrStorefront();
+      return;
+    }
+
+    const soldoutBtn = ev.target.closest('[data-catalog-soldout]');
+    if (soldoutBtn && pid) {
+      const itemId = soldoutBtn.getAttribute('data-catalog-soldout');
+      const soldOut = soldoutBtn.getAttribute('data-soldout-next') === '1';
+      await apiFetch(
+        `/api/v1/partners/${pid}/catalog/${encodeURIComponent(itemId)}/sold-out`,
+        {
+          method: 'PATCH',
+          body: JSON.stringify({ soldOut }),
+        }
+      ).catch(() => { });
+      await hydrateActiveView();
       return;
     }
 
@@ -991,7 +1585,10 @@ function initBrowserApp() {
     if (editId) {
       state.catalogEditingItem = state.catalogItems.find((i) => i.id === editId) || null;
       state.catalogFormOpen = Boolean(state.catalogEditingItem);
-      renderCatalogState();
+      state.catalogFormError = '';
+      state.catalogPendingPhotoDataUrl = null;
+      state.catalogPhotoRemoved = false;
+      renderCurrentCatalogOrStorefront();
       return;
     }
 
@@ -1009,7 +1606,7 @@ function initBrowserApp() {
       ?.getAttribute('data-export-appointments-date');
     if (exportApptDate && state.partner) {
       await ui.views.appointments.exportAppointmentsPdf({
-        partnerId: state.partner.id,
+        partnerId: state.partner.id || state.partner.partnerId,
         dateStr: exportApptDate,
       });
       return;
@@ -1023,7 +1620,10 @@ function initBrowserApp() {
         `/api/v1/partners/${pid}/appointments/${encodeURIComponent(cancelApptId)}/cancel`,
         { method: 'POST', body: JSON.stringify({}) }
       ).catch(async () => {
-        await ui.views.appointments.cancelAppointmentOffline(state.partner.id, cancelApptId);
+        await ui.views.appointments.cancelAppointmentOffline(
+          state.partner.id || state.partner.partnerId,
+          cancelApptId
+        );
       });
       await hydrateActiveView();
       return;
@@ -1046,7 +1646,7 @@ function initBrowserApp() {
       ?.getAttribute('data-export-orders-date');
     if (exportOrderDate && state.partner) {
       await ui.views.orders.exportOrdersPdf({
-        partnerId: state.partner.id,
+        partnerId: state.partner.id || state.partner.partnerId,
         dateStr: exportOrderDate,
       });
       return;
@@ -1130,16 +1730,20 @@ function initBrowserApp() {
       await hydrateActiveView();
     } else if (action === 'export-appointments-pdf' && state.partner) {
       await ui.views.appointments.exportAppointmentsPdf({
-        partnerId: state.partner.id,
+        partnerId: state.partner.id || state.partner.partnerId,
         dateStr: today,
       });
     } else if (action === 'export-orders-pdf' && state.partner) {
       await ui.views.orders.exportOrdersPdf({
-        partnerId: state.partner.id,
+        partnerId: state.partner.id || state.partner.partnerId,
         dateStr: today,
       });
     } else if (action === 'export-catalog' && state.partner) {
-      await ui.views.catalog.exportCatalog(state.partner.id, state.catalogItems, 'json');
+      await ui.views.catalog.exportCatalog(
+        state.partner.id || state.partner.partnerId,
+        state.catalogItems,
+        'json'
+      );
     } else if (action === 'specialize-max' && pid) {
       if (state.specializing) return;
       syncPmeFieldsIntoState();
@@ -1231,7 +1835,7 @@ function initBrowserApp() {
       try {
         state.aiTestResult = await apiFetch('/api/v1/ai/test', {
           method: 'POST',
-          body: JSON.stringify({ partnerId: state.partner.id }),
+          body: JSON.stringify({ partnerId: state.partner.id || state.partner.partnerId }),
         });
       } catch (err) {
         state.aiTestResult = { ok: false, error: err.message };

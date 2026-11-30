@@ -14,6 +14,7 @@ const { DEFAULT_AGNOSTIC_SALES_PROMPT } = require('../ai/PersonaCompilerService'
  *
  * @param {{
  *   partnerRepository: import('../storage/repositories/PartnerRepository').PartnerRepository,
+ *   storefrontRepository?: import('../storage/repositories/StorefrontRepository').StorefrontRepository,
  *   email?: string,
  *   password?: string,
  *   displayName?: string,
@@ -23,7 +24,7 @@ const { DEFAULT_AGNOSTIC_SALES_PROMPT } = require('../ai/PersonaCompilerService'
  * @returns {{ seeded: boolean, reason: string, partner: Record<string, any> | null }}
  */
 function seedDefaultPartner(deps = {}) {
-  const { partnerRepository } = deps;
+  const { partnerRepository, storefrontRepository } = deps;
   if (!partnerRepository) {
     throw new Error('seedDefaultPartner requires partnerRepository');
   }
@@ -39,6 +40,11 @@ function seedDefaultPartner(deps = {}) {
 
   const existing = partnerRepository.findByEmail(email);
   if (existing) {
+    if (storefrontRepository) {
+      storefrontRepository.ensureConfig(existing.id, {
+        title: existing.display_name,
+      });
+    }
     return { seeded: false, reason: 'ALREADY_EXISTS', partner: existing };
   }
 
@@ -46,6 +52,11 @@ function seedDefaultPartner(deps = {}) {
   if (configuredId) {
     const existingById = partnerRepository.findById(configuredId);
     if (existingById) {
+      if (storefrontRepository) {
+        storefrontRepository.ensureConfig(existingById.id, {
+          title: existingById.display_name,
+        });
+      }
       return { seeded: false, reason: 'ALREADY_EXISTS', partner: existingById };
     }
   }
@@ -65,6 +76,12 @@ function seedDefaultPartner(deps = {}) {
     storeSegment,
     personalityPrompt: deps.personalityPrompt ?? DEFAULT_AGNOSTIC_SALES_PROMPT,
   });
+
+  if (storefrontRepository) {
+    storefrontRepository.ensureConfig(partner.id, {
+      title: partner.display_name,
+    });
+  }
 
   return { seeded: true, reason: 'CREATED', partner };
 }

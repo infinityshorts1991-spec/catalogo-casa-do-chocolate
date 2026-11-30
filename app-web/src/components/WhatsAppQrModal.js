@@ -2,6 +2,20 @@
 
 const { icon } = require('./Icons');
 
+function escapeHtml(value) {
+  return String(value ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function safeQrDataUrl(raw) {
+  const s = String(raw || '').trim();
+  return /^data:image\/(?:png|jpeg|webp);base64,[A-Za-z0-9+/=\s]+$/i.test(s) ? s : '';
+}
+
 /**
  * WhatsApp QR Code connection modal (`#waModal` equivalent) with Skeleton Shimmer.
  */
@@ -22,6 +36,7 @@ class WhatsAppQrModal {
     const status = String(state.status || 'DISCONNECTED').toUpperCase();
     const isConnected = status === 'CONNECTED';
     const isStandby = status === 'STANDBY';
+    const safeQr = safeQrDataUrl(state.qrCodeBase64);
 
     let qrBoxInner;
     if (isConnected) {
@@ -29,11 +44,11 @@ class WhatsAppQrModal {
         `<div style="display: flex; flex-direction: column; align-items: center; gap: 8px; color: var(--color-qr-fg);">`,
         `  ${icon('check-circle', { size: 48 })}`,
         `  <strong>WhatsApp Conectado</strong>`,
-        state.phoneNumber ? `<span>${state.phoneNumber}</span>` : '',
+        state.phoneNumber ? `<span>${escapeHtml(state.phoneNumber)}</span>` : '',
         `</div>`,
       ].join('');
-    } else if (state.qrCodeBase64) {
-      qrBoxInner = `<img src="${state.qrCodeBase64}" alt="WhatsApp QR Code" class="qr-image" data-wa-qr-img="true" />`;
+    } else if (safeQr) {
+      qrBoxInner = `<img src="${escapeHtml(safeQr)}" alt="WhatsApp QR Code" class="qr-image" data-wa-qr-img="true" />`;
     } else if (isStandby) {
       qrBoxInner = [
         `<div style="display: flex; flex-direction: column; align-items: center; gap: 8px; color: var(--color-qr-fg);">`,

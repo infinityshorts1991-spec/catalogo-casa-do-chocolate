@@ -11,6 +11,28 @@ function escapeHtml(value) {
     .replace(/'/g, '&#39;');
 }
 
+function safeImageUrl(raw) {
+  if (!raw || typeof raw !== 'string') return '';
+  const trimmed = raw.trim();
+  if (!trimmed || /[\x00-\x1F\x7F"'`()<>\\]/.test(trimmed)) return '';
+  if (trimmed.startsWith('//')) return '';
+  if (/^(?:\.\/|\/media\/|\/assets\/)[A-Za-z0-9_./-]+$/i.test(trimmed)) {
+    return trimmed.includes('..') ? '' : trimmed;
+  }
+  if (/^data:image\/(?:png|jpeg|jpg|webp);base64,[A-Za-z0-9+/=\s]+$/i.test(trimmed)) {
+    return trimmed;
+  }
+  if (/^https?:\/\//i.test(trimmed)) {
+    try {
+      const u = new URL(trimmed);
+      return u.protocol === 'http:' || u.protocol === 'https:' ? u.href : '';
+    } catch {
+      return '';
+    }
+  }
+  return '';
+}
+
 const FEATURE_LABELS = Object.freeze({
   bookings: 'Agendamentos',
   orders: 'Pedidos',
@@ -21,9 +43,76 @@ const FEATURE_LABELS = Object.freeze({
   ownerCommands: 'Comandos do Dono',
 });
 
+const WEEKDAYS_EDITOR = Object.freeze([
+  { dayOfWeek: 1, label: 'Segunda', defaultOpen: '09:00', defaultClose: '18:00', defaultEnabled: true },
+  { dayOfWeek: 2, label: 'Terça', defaultOpen: '09:00', defaultClose: '18:00', defaultEnabled: true },
+  { dayOfWeek: 3, label: 'Quarta', defaultOpen: '09:00', defaultClose: '18:00', defaultEnabled: true },
+  { dayOfWeek: 4, label: 'Quinta', defaultOpen: '09:00', defaultClose: '18:00', defaultEnabled: true },
+  { dayOfWeek: 5, label: 'Sexta', defaultOpen: '09:00', defaultClose: '18:00', defaultEnabled: true },
+  { dayOfWeek: 6, label: 'Sábado', defaultOpen: '09:00', defaultClose: '13:00', defaultEnabled: true },
+  { dayOfWeek: 0, label: 'Domingo', defaultOpen: '09:00', defaultClose: '13:00', defaultEnabled: false },
+]);
+
+function parseWorkingHoursState(raw) {
+  let parsed = raw;
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+      try {
+        parsed = JSON.parse(trimmed);
+      } catch {
+        parsed = raw;
+      }
+    }
+  }
+
+  const hasWeekly = Boolean(parsed && typeof parsed === 'object' && Array.isArray(parsed.weekly));
+  const weeklyMap = new Map();
+  if (hasWeekly) {
+    for (const entry of parsed.weekly) {
+      if (entry && entry.dayOfWeek !== undefined) {
+        weeklyMap.set(Number(entry.dayOfWeek), entry);
+      }
+    }
+  }
+
+  const rows = WEEKDAYS_EDITOR.map((meta) => {
+    const found = weeklyMap.get(meta.dayOfWeek);
+    if (found) {
+      const enabled = found.closed !== true && found.enabled !== false;
+      return {
+        dayOfWeek: meta.dayOfWeek,
+        label: meta.label,
+        enabled,
+        open: String(found.open || meta.defaultOpen),
+        close: String(found.close || meta.defaultClose),
+      };
+    }
+    return {
+      dayOfWeek: meta.dayOfWeek,
+      label: meta.label,
+      enabled: meta.defaultEnabled,
+      open: meta.defaultOpen,
+      close: meta.defaultClose,
+    };
+  });
+
+  const textValue =
+    typeof parsed === 'string'
+      ? parsed
+      : parsed && typeof parsed === 'object' && typeof parsed.notes === 'string'
+        ? parsed.notes
+        : typeof raw === 'string' && !hasWeekly
+          ? raw
+          : '';
+
+  return { hasWeekly, rows, textValue };
+}
+
 /**
  * DashboardView (Miolo): Painel PME completo com Hero Card ON/OFF,
- * Identidade, Grade 6 Cards, Ações Executivas, Testar IA e Painel Avançado.
+ * Identidade, Grade de Cards, Editor Estruturado de Horários (working_hours.weekly),
+ * Atalho para a Vitrine Online, Testar IA e Painel Avançado.
  */
 class DashboardView {
   constructor(ctx) {
@@ -31,7 +120,7 @@ class DashboardView {
   }
 
   getControls() {
-    const controls = ['status_overview', 'quick_sync'];
+    const controls = ['status_overview', 'quick_sync', 'weekly_hours_editor', 'storefront_shortcut'];
     if (this.ctx.uiMode === 'advanced') {
       controls.push('prompt_editor', 'business_rules', 'webhook_diagnostics');
     }
@@ -61,12 +150,7 @@ class DashboardView {
           ? JSON.stringify(businessRulesRaw, null, 2)
           : '';
     const workingHoursRaw = partner.workingHours ?? partner.working_hours ?? '';
-    const workingHoursText =
-      typeof workingHoursRaw === 'string'
-        ? workingHoursRaw
-        : workingHoursRaw
-          ? JSON.stringify(workingHoursRaw, null, 2)
-          : '';
+    const whState = parseWorkingHoursState(workingHoursRaw);
     const policiesRaw = partner.policies ?? '';
     const policiesText =
       typeof policiesRaw === 'string'
@@ -78,6 +162,7 @@ class DashboardView {
     const specializeDifferentiators = String(data.specializeDifferentiators || '');
     const specializing = Boolean(data.specializing);
     const specializeFeedback = data.specializeFeedback || null;
+    const storefrontSummary = data.storefrontSummary || null;
 
     const pdfFiles = Array.isArray(partner.pdfFiles || partner.pdf_files)
       ? partner.pdfFiles || partner.pdf_files
@@ -137,6 +222,21 @@ class DashboardView {
       )
       .join('');
 
+    const weeklyRowsHtml = whState.rows
+      .map(
+        (row) =>
+          `<div class="wh-day-row" data-wh-day="${row.dayOfWeek}">
+             <span class="wh-day-name">${row.label}</span>
+             <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;">
+               <input type="checkbox" data-wh-field="enabled" data-wh-day="${row.dayOfWeek}" ${row.enabled ? 'checked' : ''} />
+               <span style="font-size:0.82rem;color:var(--color-text-muted);">${row.enabled ? 'Aberto' : 'Fechado'}</span>
+             </label>
+             <input type="time" class="wh-time-input" data-wh-field="open" data-wh-day="${row.dayOfWeek}" value="${escapeHtml(row.open)}" ${row.enabled ? '' : 'disabled'} aria-label="Abertura ${row.label}" />
+             <input type="time" class="wh-time-input" data-wh-field="close" data-wh-day="${row.dayOfWeek}" value="${escapeHtml(row.close)}" ${row.enabled ? '' : 'disabled'} aria-label="Fechamento ${row.label}" />
+           </div>`
+      )
+      .join('');
+
     const aiTest = data.aiTestResult || null;
     const aiTestHtml = aiTest
       ? `<div class="autonmax-card" data-ai-test-result="true" style="margin-bottom:16px;">
@@ -175,6 +275,9 @@ class DashboardView {
     const ordersCount = Number(data.ordersCount || 0);
     const ordersTodayCount = Number(data.ordersTodayCount ?? 0);
 
+    const storefrontPublished = Boolean(storefrontSummary?.published);
+    const storefrontUrl = storefrontSummary?.publicUrl || '';
+
     return [
       `<section data-view="dashboard" data-ui-mode="${mode}">`,
       `  <div class="attendant-header-banner">`,
@@ -206,8 +309,23 @@ class DashboardView {
       `    </div>`,
       `    <button type="button" class="exec-action-btn glow-blue" data-action="connect-whatsapp">${icon('qr-code', { size: 18 })} <span>Conectar WhatsApp</span></button>`,
       `  </div>`,
-      `  <div style="display:flex;justify-content:flex-end;margin-bottom:16px;">`,
-      `    <button type="button" class="exec-action-btn" data-action="test-ai">${icon('sparkles', { size: 16 })} <span>Testar IA (Groq)</span></button>`,
+      `  <div class="knowledge-card" style="display:flex;justify-content:space-between;align-items:center;gap:14px;flex-wrap:wrap;margin-bottom:18px;">`,
+      `    <div style="display:flex;align-items:center;gap:12px;">`,
+      `      <div class="k-icon">${icon('globe', { size: 20 })}</div>`,
+      `      <div>`,
+      `        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">`,
+      `          <h4 style="margin:0;font-family:var(--font-heading);">Vitrine Online & Checkout</h4>`,
+      storefrontSummary
+        ? `          <span class="sf-status-pill ${storefrontPublished ? 'is-ok' : 'is-warn'}">${storefrontPublished ? 'Publicada' : 'Rascunho'}</span>`
+        : '',
+      `        </div>`,
+      `        <p style="margin:4px 0 0;font-size:0.88rem;color:var(--color-text-muted);">${storefrontUrl ? escapeHtml(storefrontUrl) : 'Configure seu link público sem cadastro, categorias, Pix, parcelamento e KPIs.'}</p>`,
+      `      </div>`,
+      `    </div>`,
+      `    <div style="display:flex;gap:8px;flex-wrap:wrap;">`,
+      `      <button type="button" class="exec-action-btn primary" data-nav-view="storefront">${icon('globe', { size: 16 })} <span>Gerenciar Vitrine</span></button>`,
+      `      <button type="button" class="exec-action-btn" data-action="test-ai">${icon('sparkles', { size: 16 })} <span>Testar IA (Groq)</span></button>`,
+      `    </div>`,
       `  </div>`,
       aiTestHtml,
       `  <div class="knowledge-card">`,
@@ -223,7 +341,7 @@ class DashboardView {
       `      </div>`,
       `      <input type="text" class="dark-input" data-pme-field="welcomeMessage" value="${escapeHtml(welcomeMessage)}" placeholder="Mensagem de boas-vindas padrão" />`,
       `      <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap;">`,
-      `        <img src="${escapeHtml(logoUrl)}" alt="Logo" class="user-avatar" onerror="this.style.display='none'" />`,
+      `        <img src="${escapeHtml(safeImageUrl(logoUrl))}" alt="Logo" class="user-avatar" onerror="this.style.display='none'" />`,
       `        <label class="exec-action-btn" style="cursor:pointer;">`,
       `          ${icon('upload', { size: 16 })} <span>Mudar Logo</span>`,
       `          <input type="file" accept="image/*" style="display:none;" data-pme-upload="logo" />`,
@@ -273,12 +391,19 @@ class DashboardView {
       `      <button type="button" class="exec-action-btn primary" data-nav-catalog="PRODUCT">${icon('shopping-bag', { size: 16 })} <span>Gerenciar Produtos (Dashboard)</span></button>`,
       `    </div>`,
       `    <div class="knowledge-card">`,
-      `      <div style="display:flex;align-items:center;gap:10px;margin-bottom:10px;"><div class="k-icon">${icon('clock', { size: 20 })}</div><h4 style="margin:0;">Horários & Agenda</h4></div>`,
-      `      <textarea class="dark-input" rows="4" data-pme-field="workingHours" placeholder="Ex: Seg a Sáb das 09:00 às 18:00...">${escapeHtml(workingHoursText)}</textarea>`,
+      `      <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:10px;flex-wrap:wrap;">`,
+      `        <div style="display:flex;align-items:center;gap:10px;"><div class="k-icon">${icon('clock', { size: 20 })}</div><h4 style="margin:0;">Horários & Agenda (America/Sao_Paulo)</h4></div>`,
+      `        <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;font-size:0.84rem;color:var(--color-text-muted);">`,
+      `          <input type="checkbox" data-wh-use-weekly="true" ${whState.hasWeekly ? 'checked' : ''} />`,
+      `          <span>Usar grade semanal</span>`,
+      `        </label>`,
+      `      </div>`,
+      `      <div class="wh-weekly-grid" data-wh-weekly-editor="true">${weeklyRowsHtml}</div>`,
+      `      <textarea class="dark-input" rows="2" data-pme-field="workingHours" placeholder="Observação ou formato textual (ex: Seg a Sáb das 09:00 às 18:00)...">${escapeHtml(whState.textValue)}</textarea>`,
       `    </div>`,
       `    <div class="knowledge-card">`,
       `      <div style="display:flex;align-items:center;gap:10px;margin-bottom:10px;"><div class="k-icon">${icon('shield', { size: 20 })}</div><h4 style="margin:0;">Políticas Internas</h4></div>`,
-      `      <textarea class="dark-input" rows="4" data-pme-field="policies" placeholder="Cancelamento, Pix, cartão, trocas...">${escapeHtml(policiesText)}</textarea>`,
+      `      <textarea class="dark-input" rows="6" data-pme-field="policies" placeholder="Cancelamento, Pix, cartão, trocas...">${escapeHtml(policiesText)}</textarea>`,
       `    </div>`,
       `  </div>`,
       `  <div class="pme-v2-grid" style="margin-top:16px;">`,
@@ -305,4 +430,4 @@ class DashboardView {
   }
 }
 
-module.exports = { DashboardView };
+module.exports = { DashboardView, WEEKDAYS_EDITOR, parseWorkingHoursState };

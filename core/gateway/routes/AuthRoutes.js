@@ -45,11 +45,17 @@ function sanitizePartner(partner) {
  * @param {{
  *   partnerRepository: import('../../storage/repositories/PartnerRepository').PartnerRepository,
  *   authRepository: import('../../storage/repositories/AuthRepository').AuthRepository,
- *   authMiddleware: import('../middlewares/AuthMiddleware').AuthMiddleware
+ *   authMiddleware: import('../middlewares/AuthMiddleware').AuthMiddleware,
+ *   storefrontRepository?: import('../../storage/repositories/StorefrontRepository').StorefrontRepository | null
  * }} deps
  */
 function createAuthRoutes(deps) {
-  const { partnerRepository, authRepository, authMiddleware } = deps;
+  const {
+    partnerRepository,
+    authRepository,
+    authMiddleware,
+    storefrontRepository,
+  } = deps;
 
   return [
     {
@@ -69,6 +75,24 @@ function createAuthRoutes(deps) {
             'VALIDATION_ERROR',
             'email, password e displayName são obrigatórios.'
           );
+        }
+
+        if (body.id !== undefined && body.id !== null) {
+          const rawId = String(body.id).trim();
+          if (!/^[a-zA-Z0-9_-]{1,64}$/.test(rawId)) {
+            return sendError(
+              400,
+              'VALIDATION_ERROR',
+              'id de parceiro inválido.'
+            );
+          }
+          if (partnerRepository.findById(rawId)) {
+            return sendError(
+              409,
+              'PARTNER_ID_ALREADY_EXISTS',
+              'Identificador de parceiro já está em uso.'
+            );
+          }
         }
 
         const existing = partnerRepository.findByEmail(email);
@@ -106,6 +130,12 @@ function createAuthRoutes(deps) {
             );
           }
           throw err;
+        }
+
+        if (storefrontRepository) {
+          storefrontRepository.ensureConfig(partner.id, {
+            title: partner.display_name,
+          });
         }
 
         const { token, expiresAtMs } = authMiddleware.signJwt({
@@ -151,6 +181,12 @@ function createAuthRoutes(deps) {
             'INVALID_CREDENTIALS',
             'E-mail ou senha inválidos.'
           );
+        }
+
+        if (storefrontRepository) {
+          storefrontRepository.ensureConfig(partner.id, {
+            title: partner.display_name,
+          });
         }
 
         const { token, expiresAtMs } = authMiddleware.signJwt({

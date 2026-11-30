@@ -20,8 +20,12 @@ const STATIC_MIME_TYPES = Object.freeze({
   '.txt': 'text/plain; charset=utf-8',
 });
 const { DomainError } = require('../domain/RegionalNormalizer');
+const { StorefrontRepository } = require('../storage/repositories/StorefrontRepository');
+const { StorefrontService } = require('../domain/StorefrontService');
+const { MediaStorageService } = require('./MediaStorageService');
 const { CorsMiddleware } = require('./middlewares/CorsMiddleware');
 const { AuthMiddleware } = require('./middlewares/AuthMiddleware');
+const { PublicRateLimiter } = require('./middlewares/PublicRateLimiter');
 const { SseManager } = require('./events/SseManager');
 const { WebhookDispatcher } = require('./events/WebhookDispatcher');
 const { createHealthRoutes } = require('./routes/HealthRoutes');
@@ -34,10 +38,12 @@ const { createOrderRoutes } = require('./routes/OrderRoutes');
 const { createChannelRoutes } = require('./routes/ChannelRoutes');
 const { createConversationRoutes } = require('./routes/ConversationRoutes');
 const { createWebhookRoutes } = require('./routes/WebhookRoutes');
+const { createPublicStorefrontRoutes } = require('./routes/PublicStorefrontRoutes');
+const { createStorefrontRoutes } = require('./routes/StorefrontRoutes');
 
 /**
- * Compiles an express-style path (`/api/v1/partners/:partnerId/catalog/:itemId`)
- * into a RegExp and ordered parameter key array.
+ * Compiles an express-style path (`/api/v1/partners/:partnerId/catalog/:itemId`
+ * or wildcard `/storefront/:assetPath*`) into a RegExp and ordered parameter key array.
  * @param {string} pathPattern
  */
 function compileRoutePath(pathPattern) {
@@ -45,6 +51,10 @@ function compileRoutePath(pathPattern) {
   const escaped = pathPattern
     .split('/')
     .map((segment) => {
+      if (segment.startsWith(':') && segment.endsWith('*')) {
+        keys.push(segment.slice(1, -1));
+        return '(.+)';
+      }
       if (segment.startsWith(':')) {
         keys.push(segment.slice(1));
         return '([^/]+)';
@@ -105,7 +115,46 @@ class GatewayServer {
         sseManager: this.sseManager,
       });
 
+    const storefrontRepository =
+      deps.storefrontRepository ||
+      (deps.dbManager ? new StorefrontRepository(deps.dbManager) : null);
+    this._ownsMediaStorageService = !deps.mediaStorageService;
+    const mediaStorageService =
+      deps.mediaStorageService ||
+      new MediaStorageService({
+        storefrontRepository,
+        partnerRepository: deps.partnerRepository,
+      });
+    const storefrontService =
+      deps.storefrontService ||
+      (storefrontRepository
+        ? new StorefrontService({
+            dbManager: deps.dbManager,
+            storefrontRepository,
+            catalogRepository:
+              deps.catalogRepository || deps.catalogService?.catalogRepository,
+            partnerRepository: deps.partnerRepository,
+            mediaStorageService,
+            sessionManager: deps.sessionManager,
+          })
+        : null);
+    this._ownsPublicRateLimiter = !deps.publicRateLimiter;
+    const publicRateLimiter = deps.publicRateLimiter || new PublicRateLimiter();
+
+    this.storefrontRepository = storefrontRepository;
+    this.storefrontService = storefrontService;
+    this.mediaStorageService = mediaStorageService;
+    this.publicRateLimiter = publicRateLimiter;
+
     const routeDefs = [
+      ...(storefrontService && mediaStorageService
+        ? createPublicStorefrontRoutes({
+            storefrontService,
+            mediaStorageService,
+            publicRateLimiter,
+            storefrontWebDir: deps.storefrontWebDir,
+          })
+        : []),
       ...createHealthRoutes({
         dbManager: deps.dbManager,
         promptPin: deps.promptPin,
@@ -117,6 +166,7 @@ class GatewayServer {
         partnerRepository: deps.partnerRepository,
         authRepository: deps.authRepository,
         authMiddleware: this.authMiddleware,
+        storefrontRepository,
       }),
       ...createPartnerRoutes({
         partnerRepository: deps.partnerRepository,
@@ -128,9 +178,19 @@ class GatewayServer {
       ...createFeatureRoutes({
         partnerRepository: deps.partnerRepository,
       }),
+      ...(storefrontService && storefrontRepository
+        ? createStorefrontRoutes({
+            storefrontService,
+            storefrontRepository,
+            partnerRepository: deps.partnerRepository,
+            mediaStorageService,
+          })
+        : []),
       ...createCatalogRoutes({
         catalogService: deps.catalogService,
         queueRepository: deps.queueRepository,
+        mediaStorageService,
+        storefrontService,
       }),
       ...createBookingRoutes({
         bookingService: deps.bookingService,
@@ -204,10 +264,12 @@ class GatewayServer {
 
     const sendJson = (statusCode, payload) => {
       if (res.writableEnded) return;
+      const raw = JSON.stringify(payload);
       res.writeHead(statusCode, {
         'Content-Type': 'application/json; charset=utf-8',
+        'Content-Length': Buffer.byteLength(raw),
       });
-      res.end(JSON.stringify(payload));
+      res.end(req.method === 'HEAD' ? undefined : raw);
     };
 
     const sendOk = (data, statusCode = 200) => {
@@ -233,6 +295,22 @@ class GatewayServer {
         return;
       }
 
+      const rawPathname = String(req.url || '/').split('?')[0];
+      let decodedRawPathname = rawPathname;
+      try {
+        decodedRawPathname = decodeURIComponent(rawPathname);
+      } catch {
+        return sendError(400, 'BAD_REQUEST', 'URL inválida.');
+      }
+      if (
+        rawPathname.includes('..') ||
+        decodedRawPathname.includes('..') ||
+        decodedRawPathname.includes('\0') ||
+        decodedRawPathname.includes('\\')
+      ) {
+        return sendError(403, 'FORBIDDEN', 'Caminho inválido.');
+      }
+
       const parsedUrl = new URL(req.url || '/', 'http://localhost');
       const pathname = parsedUrl.pathname;
       const matched = this._matchRoute(req.method || 'GET', pathname);
@@ -242,6 +320,9 @@ class GatewayServer {
           this.serveStaticUi &&
           (req.method === 'GET' || req.method === 'HEAD') &&
           !pathname.startsWith('/api/') &&
+          !pathname.startsWith('/loja/') &&
+          !pathname.startsWith('/storefront/') &&
+          !pathname.startsWith('/media/') &&
           pathname !== '/health'
         ) {
           const served = this._tryServeStatic(req, res, pathname, sendError);
@@ -284,6 +365,7 @@ class GatewayServer {
       if (['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method)) {
         body = await AuthMiddleware.readJsonBody(req, {
           isUpload: Boolean(route.isUpload),
+          maxBytes: route.maxBodyBytes,
         });
       }
 
@@ -316,10 +398,11 @@ class GatewayServer {
       if (err?.code === 'PARTNER_NOT_FOUND' || err?.code === 'PARTNER_INACTIVE') {
         return sendError(404, err.code, err.message);
       }
+      console.error(`[GATEWAY_ERROR] ${requestId}:`, err?.stack || err?.message || err);
       return sendError(
         500,
         'INTERNAL_SERVER_ERROR',
-        err?.message || 'Internal Server Error'
+        'Erro interno do servidor.'
       );
     }
   }
@@ -334,6 +417,11 @@ class GatewayServer {
       return false;
     }
 
+    if (/%2e|%2f|%5c/i.test(pathname)) {
+      sendError(403, 'FORBIDDEN', 'Caminho inválido.');
+      return true;
+    }
+
     let decoded;
     try {
       decoded = decodeURIComponent(pathname);
@@ -342,7 +430,7 @@ class GatewayServer {
       return true;
     }
 
-    if (decoded.includes('\0') || decoded.includes('..')) {
+    if (decoded.includes('\0') || decoded.includes('..') || decoded.includes('\\')) {
       sendError(403, 'FORBIDDEN', 'Caminho inválido.');
       return true;
     }
@@ -430,11 +518,17 @@ class GatewayServer {
   }
 
   /**
-   * Closes SSE streams, webhook retry timers, and the HTTP server cleanly.
+   * Closes SSE streams, webhook retry timers, internal storefront/media timers, and the HTTP server cleanly.
    */
   async close() {
     this.sseManager.close();
     this.webhookDispatcher.close();
+    if (this._ownsPublicRateLimiter && this.publicRateLimiter) {
+      this.publicRateLimiter.stop();
+    }
+    if (this._ownsMediaStorageService && this.mediaStorageService) {
+      this.mediaStorageService.stop();
+    }
 
     if (!this.server.listening) {
       return;

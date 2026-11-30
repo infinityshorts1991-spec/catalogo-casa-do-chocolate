@@ -6,21 +6,43 @@ const { DatabaseManager } = require('../DatabaseManager');
 const VALID_ORDER_STATUSES = new Set(['CONFIRMED', 'CANCELLED', 'DELIVERED']);
 
 /**
- * Normalizes an order row with parsed items array.
+ * Normalizes an order row with parsed items, payment splits, and checkout metadata.
  * @param {Record<string, unknown> | null | undefined} row
  */
 function hydrateOrder(row) {
   const plain = DatabaseManager.toPlain(row);
   if (!plain) return null;
+
+  const totalCents = Number(plain.total_cents);
+  const subtotalCents =
+    plain.subtotal_cents !== null && plain.subtotal_cents !== undefined
+      ? Number(plain.subtotal_cents)
+      : totalCents;
+
   return {
     ...plain,
-    total_cents: Number(plain.total_cents),
+    origin: plain.origin || 'WHATSAPP_DIRECT',
+    total_cents: totalCents,
+    subtotal_cents: subtotalCents,
+    delivery_fee_cents: Number(plain.delivery_fee_cents ?? 0),
     items: DatabaseManager.parseJson(plain.items_json, []),
+    payment_splits: DatabaseManager.parseJson(plain.payment_splits_json, []),
+    cash_tendered_cents:
+      plain.cash_tendered_cents !== null && plain.cash_tendered_cents !== undefined
+        ? Number(plain.cash_tendered_cents)
+        : null,
+    change_due_cents:
+      plain.change_due_cents !== null && plain.change_due_cents !== undefined
+        ? Number(plain.change_due_cents)
+        : null,
+    after_hours_flag: Boolean(Number(plain.after_hours_flag ?? 0) === 1),
+    next_open_label: plain.next_open_label ?? null,
+    checkout_metadata: DatabaseManager.parseJson(plain.checkout_metadata_json, {}),
   };
 }
 
 /**
- * Repository for product orders (`orders`) with immutable item/total snapshots.
+ * Repository for product orders (`orders`) with immutable item/total/payment snapshots.
  */
 class OrderRepository {
   /**
@@ -41,6 +63,8 @@ class OrderRepository {
    * Creates a product order atomically.
    * If `items` entries omit snapshot pricing (`priceCents` / `price_cents`),
    * resolves active PRODUCT records from `catalog_items` and computes `total_cents`.
+   * Preserves `version_hash`, `short_code`, `base_price_cents`, and `promo_price_cents`
+   * in `items_json`.
    * @param {Record<string, unknown>} data
    */
   create(data) {
@@ -57,6 +81,33 @@ class OrderRepository {
     const status = String(data.status || 'CONFIRMED').toUpperCase();
     const idempotencyKey = data.idempotencyKey ?? data.idempotency_key ?? null;
 
+    const origin = String(data.origin || 'WHATSAPP_DIRECT');
+    const deliveryFeeCents = Number(
+      data.deliveryFeeCents ?? data.delivery_fee_cents ?? 0
+    );
+    const paymentSplitsJson = DatabaseManager.stringifyJson(
+      data.paymentSplits ?? data.payment_splits ?? data.payment_splits_json,
+      '[]'
+    );
+    const rawCashTendered = data.cashTenderedCents ?? data.cash_tendered_cents;
+    const cashTenderedCents =
+      rawCashTendered !== null && rawCashTendered !== undefined
+        ? Number(rawCashTendered)
+        : null;
+    const rawChangeDue = data.changeDueCents ?? data.change_due_cents;
+    const changeDueCents =
+      rawChangeDue !== null && rawChangeDue !== undefined
+        ? Number(rawChangeDue)
+        : null;
+    const afterHoursFlag = Number(
+      Boolean(data.afterHoursFlag ?? data.after_hours_flag ?? false)
+    );
+    const nextOpenLabel = data.nextOpenLabel ?? data.next_open_label ?? null;
+    const checkoutMetadataJson = DatabaseManager.stringifyJson(
+      data.checkoutMetadata ?? data.checkout_metadata ?? data.checkout_metadata_json,
+      '{}'
+    );
+
     if (!partnerId || !clientName) {
       throw new Error('OrderRepository.create requires partnerId and clientName');
     }
@@ -66,10 +117,15 @@ class OrderRepository {
     if (!Array.isArray(rawItems) && typeof data.items_json !== 'string') {
       throw new Error('OrderRepository.create requires an items array or items_json');
     }
+    if (!Number.isInteger(deliveryFeeCents) || deliveryFeeCents < 0) {
+      throw new Error(`delivery_fee_cents must be a non-negative integer, got: ${deliveryFeeCents}`);
+    }
 
     return DatabaseManager.runInTransaction(this.dbOrManager, (db) => {
       let resolvedItems;
       let totalCents = data.totalCents ?? data.total_cents;
+      let subtotalCents = data.subtotalCents ?? data.subtotal_cents;
+      let computedSubtotal;
 
       if (Array.isArray(rawItems)) {
         let computedTotal = 0;
@@ -89,13 +145,28 @@ class OrderRepository {
             if (!Number.isInteger(cents) || cents < 0) {
               throw new Error(`Invalid item price_cents: ${cents}`);
             }
+            const basePriceRaw = entry.base_price_cents ?? entry.basePriceCents;
+            const basePriceCents =
+              basePriceRaw !== null && basePriceRaw !== undefined
+                ? Number(basePriceRaw)
+                : cents;
+            const promoPriceRaw = entry.promo_price_cents ?? entry.promoPriceCents;
+            const promoPriceCents =
+              promoPriceRaw !== null && promoPriceRaw !== undefined
+                ? Number(promoPriceRaw)
+                : null;
+
             computedTotal += cents * qty;
             return {
               catalog_item_id: catalogItemId || null,
+              short_code: entry.short_code ?? entry.shortCode ?? null,
               name: String(itemName),
+              base_price_cents: basePriceCents,
+              promo_price_cents: promoPriceCents,
               price_cents: cents,
               qty,
               subtotal_cents: cents * qty,
+              version_hash: entry.version_hash ?? entry.versionHash ?? null,
             };
           }
 
@@ -122,11 +193,23 @@ class OrderRepository {
             );
           }
 
-          const cents = Number(catalogItem.price_cents);
+          const basePriceCents = Number(catalogItem.price_cents);
+          const promoPriceCents =
+            catalogItem.promo_price_cents !== null && catalogItem.promo_price_cents !== undefined
+              ? Number(catalogItem.promo_price_cents)
+              : null;
+          const cents =
+            promoPriceCents !== null && promoPriceCents > 0 && promoPriceCents < basePriceCents
+              ? promoPriceCents
+              : basePriceCents;
+
           computedTotal += cents * qty;
           return {
             catalog_item_id: catalogItem.id,
+            short_code: catalogItem.short_code ?? null,
             name: catalogItem.name,
+            base_price_cents: basePriceCents,
+            promo_price_cents: promoPriceCents,
             price_cents: cents,
             qty,
             subtotal_cents: cents * qty,
@@ -134,8 +217,12 @@ class OrderRepository {
           };
         });
 
+        computedSubtotal = computedTotal;
+        if (subtotalCents === undefined) {
+          subtotalCents = computedSubtotal;
+        }
         if (totalCents === undefined) {
-          totalCents = computedTotal;
+          totalCents = computedSubtotal + deliveryFeeCents;
         }
       } else {
         resolvedItems = DatabaseManager.parseJson(data.items_json, []);
@@ -146,6 +233,11 @@ class OrderRepository {
         throw new Error(`total_cents must be a non-negative integer, got: ${finalTotal}`);
       }
 
+      const finalSubtotal =
+        subtotalCents !== undefined && subtotalCents !== null
+          ? Number(subtotalCents)
+          : Math.max(0, finalTotal - deliveryFeeCents);
+
       const itemsJson =
         typeof data.items_json === 'string' && !Array.isArray(rawItems)
           ? data.items_json
@@ -155,8 +247,11 @@ class OrderRepository {
         `INSERT INTO orders (
           id, partner_id, customer_id, client_name, customer_phone,
           items_json, total_cents, payment_method, delivery_type,
-          address, notes, status, idempotency_key
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          address, notes, status, idempotency_key,
+          origin, subtotal_cents, delivery_fee_cents, payment_splits_json,
+          cash_tendered_cents, change_due_cents, after_hours_flag,
+          next_open_label, checkout_metadata_json
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       ).run(
         id,
         partnerId,
@@ -170,7 +265,16 @@ class OrderRepository {
         address,
         notes,
         status,
-        idempotencyKey
+        idempotencyKey,
+        origin,
+        finalSubtotal,
+        deliveryFeeCents,
+        paymentSplitsJson,
+        cashTenderedCents,
+        changeDueCents,
+        afterHoursFlag,
+        nextOpenLabel,
+        checkoutMetadataJson
       );
 
       return hydrateOrder(db.prepare('SELECT * FROM orders WHERE id = ?').get(id));
@@ -312,4 +416,4 @@ class OrderRepository {
   }
 }
 
-module.exports = { OrderRepository };
+module.exports = { OrderRepository, hydrateOrder };

@@ -1,6 +1,119 @@
 'use strict';
 
 const crypto = require('node:crypto');
+const dns = require('node:dns');
+const net = require('node:net');
+
+const FORBIDDEN_HOSTNAMES = new Set([
+  'localhost',
+  'localhost.localdomain',
+  'ip6-localhost',
+  'ip6-loopback',
+  'metadata.google.internal',
+  'metadata',
+]);
+
+/**
+ * Checks whether an IPv4/IPv6 literal belongs to loopback, link-local, RFC1918 private,
+ * CGNAT, ULA, multicast, or unspecified address space.
+ * @param {string} rawIp
+ * @returns {boolean}
+ */
+function isPrivateOrForbiddenIp(rawIp) {
+  let ip = String(rawIp || '').trim().toLowerCase();
+  if (!ip) return true;
+  if (ip.startsWith('[') && ip.endsWith(']')) {
+    ip = ip.slice(1, -1);
+  }
+  const zoneIdx = ip.indexOf('%');
+  if (zoneIdx !== -1) {
+    ip = ip.slice(0, zoneIdx);
+  }
+
+  // Handle IPv4-mapped IPv6 addresses: ::ffff:127.0.0.1 or ::ffff:7f00:0001
+  if (ip.startsWith('::ffff:')) {
+    const tail = ip.slice(7);
+    if (net.isIPv4(tail)) {
+      ip = tail;
+    } else {
+      const hexParts = tail.split(':');
+      if (hexParts.length === 2) {
+        const hi = parseInt(hexParts[0], 16);
+        const lo = parseInt(hexParts[1], 16);
+        if (!Number.isNaN(hi) && !Number.isNaN(lo)) {
+          ip = `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
+        }
+      }
+    }
+  }
+
+  if (net.isIPv4(ip)) {
+    const parts = ip.split('.').map(Number);
+    const [a, b] = parts;
+    if (a === 0 || a === 10 || a === 127) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true;
+    if (a === 169 && b === 254) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 192 && b === 0 && parts[2] === 0) return true;
+    if (a >= 224) return true;
+    return false;
+  }
+
+  if (net.isIPv6(ip)) {
+    if (ip === '::' || ip === '::1') return true;
+    if (/^fe[89ab][0-9a-f]:/i.test(ip)) return true;
+    if (/^f[cd][0-9a-f]{2}:/i.test(ip) || /^f[cd][0-9a-f]{2}$/i.test(ip)) return true;
+    if (/^ff/i.test(ip)) return true;
+    return false;
+  }
+
+  return true;
+}
+
+/**
+ * Validates an outbound webhook URL against SSRF (scheme, credentials, forbidden hosts,
+ * private/loopback/link-local IPs).
+ * @param {unknown} rawUrl
+ * @returns {{ ok: boolean, url?: URL, hostname?: string, error?: string }}
+ */
+function validateWebhookUrl(rawUrl) {
+  const trimmed = String(rawUrl || '').trim();
+  if (!trimmed) {
+    return { ok: false, error: 'targetUrl HTTP/HTTPS válido é obrigatório.' };
+  }
+
+  let parsed;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return { ok: false, error: 'targetUrl HTTP/HTTPS inválido.' };
+  }
+
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    return { ok: false, error: 'Apenas esquemas HTTP/HTTPS são permitidos para webhooks.' };
+  }
+  if (parsed.username || parsed.password) {
+    return { ok: false, error: 'Credenciais em URL de webhook não são permitidas.' };
+  }
+
+  const hostname = parsed.hostname.replace(/^\[|\]$/g, '').toLowerCase();
+  if (
+    !hostname ||
+    FORBIDDEN_HOSTNAMES.has(hostname) ||
+    hostname.endsWith('.localhost') ||
+    hostname.endsWith('.local') ||
+    hostname.endsWith('.internal')
+  ) {
+    return { ok: false, error: 'Host de webhook interno ou reservado não permitido (SSRF).' };
+  }
+
+  if (net.isIP(hostname) !== 0 && isPrivateOrForbiddenIp(hostname)) {
+    return { ok: false, error: 'Endereço IP privado, loopback ou link-local não permitido (SSRF).' };
+  }
+
+  return { ok: true, url: parsed, hostname };
+}
 
 /**
  * Outbound HMAC-SHA256 Webhook Dispatcher aligned with Doc 02 Section 4.
@@ -117,6 +230,34 @@ class WebhookDispatcher {
       return { ok: true, delivered: false, skipped: true, envelope };
     }
 
+    const urlCheck = validateWebhookUrl(resolved.targetUrl);
+    if (!urlCheck.ok) {
+      return {
+        ok: false,
+        delivered: false,
+        blocked: true,
+        error: `SSRF_BLOCKED: ${urlCheck.error}`,
+        envelope,
+      };
+    }
+
+    if (this.fetchImpl === globalThis.fetch && net.isIP(urlCheck.hostname) === 0) {
+      try {
+        const records = await dns.promises.lookup(urlCheck.hostname, { all: true });
+        if (!Array.isArray(records) || records.some((r) => isPrivateOrForbiddenIp(r.address))) {
+          return {
+            ok: false,
+            delivered: false,
+            blocked: true,
+            error: 'SSRF_BLOCKED: Host resolve para endereço IP privado ou interno.',
+            envelope,
+          };
+        }
+      } catch {
+        // Proceed to fetch timeout/error if DNS unavailable in offline test
+      }
+    }
+
     const rawBody = JSON.stringify(envelope);
     const signature = this.signBody(rawBody);
 
@@ -138,6 +279,7 @@ class WebhookDispatcher {
             'X-Autonmax-Event': envelope.eventType,
           },
           body: rawBody,
+          redirect: 'manual',
           signal: controller.signal,
         });
         if (res.ok) {
@@ -190,4 +332,4 @@ class WebhookDispatcher {
   }
 }
 
-module.exports = { WebhookDispatcher };
+module.exports = { WebhookDispatcher, validateWebhookUrl, isPrivateOrForbiddenIp };

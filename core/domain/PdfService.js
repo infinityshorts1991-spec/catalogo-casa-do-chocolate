@@ -3,13 +3,49 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { formatPriceCents, formatFriendly } = require('./RegionalNormalizer');
+const { formatSplitsLabel } = require('./PaymentCalculator');
 
 const MAX_LINE_WIDTH = 85;
 const LINES_PER_PAGE = 48;
 
+const ORIGIN_LABELS_ASCII = Object.freeze({
+  STOREFRONT_DIRECT: 'Vitrine Online',
+  WHATSAPP_ASSISTED_STOREFRONT: 'WhatsApp (via Vitrine)',
+  WHATSAPP_DIRECT: 'WhatsApp Direto',
+  PANEL_MANUAL: 'Painel Manual',
+});
+
+function formatOriginAscii(origin) {
+  const key = String(origin || 'WHATSAPP_DIRECT').toUpperCase();
+  return ORIGIN_LABELS_ASCII[key] || key;
+}
+
+function formatDeliveryAscii(deliveryType) {
+  const val = String(deliveryType || '').toUpperCase();
+  if (val === 'DELIVERY') return 'Entrega';
+  if (val === 'PICKUP') return 'Retirada na loja';
+  return val || 'Nao informado';
+}
+
+function formatOrderPaymentAscii(ord) {
+  const splits = Array.isArray(ord?.payment_splits) ? ord.payment_splits : [];
+  if (splits.length > 0) {
+    return formatSplitsLabel(splits, { ascii: true });
+  }
+  const method = String(ord?.payment_method || '').trim();
+  if (!method) return 'Nao informado';
+  const upper = method.toUpperCase();
+  if (upper === 'PIX') return 'Pix';
+  if (upper === 'CASH') return 'Dinheiro';
+  if (upper === 'DEBIT_CARD') return 'Cartao de Debito';
+  if (upper === 'CREDIT_CARD') return 'Cartao de Credito';
+  return method;
+}
+
 /**
  * Native PDF 1.4 generator without Puppeteer or headless browsers.
  * Supports in-memory Buffer generation and optional filesystem export.
+ * Enforces pure ASCII (0x20-0x7E) without emoji `?` artifacts.
  */
 class PdfService {
   /**
@@ -20,19 +56,40 @@ class PdfService {
   }
 
   /**
-   * Normalizes text to ASCII-safe PDF string literals.
+   * Collapses newlines and control characters inside single-line metadata fields
+   * so user-supplied values (client_name, address, notes) cannot forge PDF lines.
+   * @param {unknown} s
+   * @returns {string}
+   */
+  static sanitizeField(s) {
+    return String(s ?? '')
+      .replace(/[\r\n\t]+/g, ' ')
+      .replace(/[\x00-\x1F\x7F]/g, '')
+      .replace(/\s{2,}/g, ' ')
+      .trim();
+  }
+
+  /**
+   * Normalizes text to pure ASCII-safe PDF string literals (0x20-0x7E, zero emoji `?`).
    * @param {string} s
    * @returns {string}
    */
   static escapePdfText(s) {
     const normalized = String(s || '')
+      .replace(/[\u2014\u2013]/g, '-')
+      .replace(/\u2192/g, '->')
+      .replace(/\u2022/g, '-')
+      .replace(/\p{Extended_Pictographic}/gu, '')
+      .replace(/[\uFE0E\uFE0F\u200D]/g, '')
       .normalize('NFD')
-      .replace(/[\u0300-\u036f]/g, '');
+      .replace(/[\u0300-\u036f]/g, '')
+      .replace(/\s{2,}/g, ' ')
+      .trim();
     return normalized
       .replace(/\\/g, '\\\\')
       .replace(/\(/g, '\\(')
       .replace(/\)/g, '\\)')
-      .replace(/[^\x20-\x7E]/g, '?');
+      .replace(/[^\x20-\x7E]/g, '');
   }
 
   /**
@@ -146,13 +203,19 @@ class PdfService {
    */
   generatePdfReport(options) {
     const buffer = this.generatePdfBuffer(options);
-    const filename = options.filename || `report_${Date.now()}.pdf`;
+    const rawName = options.filename ? path.basename(String(options.filename)) : '';
+    const safeName = rawName.replace(/[^A-Za-z0-9_.-]/g, '_').replace(/^\.+/, '') || `report_${Date.now()}.pdf`;
+    const filename = safeName.toLowerCase().endsWith('.pdf') ? safeName : `${safeName}.pdf`;
     const targetDir = options.outputDir || this.reportsDir;
     let filePath = null;
 
     if (targetDir) {
-      fs.mkdirSync(targetDir, { recursive: true });
-      filePath = path.join(targetDir, filename);
+      const resolvedDir = path.resolve(targetDir);
+      fs.mkdirSync(resolvedDir, { recursive: true });
+      filePath = path.resolve(resolvedDir, filename);
+      if (!filePath.startsWith(resolvedDir + path.sep)) {
+        throw new Error('Invalid PDF output path');
+      }
       fs.writeFileSync(filePath, buffer);
     }
 
@@ -170,16 +233,18 @@ class PdfService {
    * @param {{ partnerName: string, dateStr: string, appointments: Array<Record<string, any>> }} params
    */
   buildAppointmentsPdf({ partnerName, dateStr, appointments = [] }) {
-    const title = `Agenda Diaria - ${partnerName || 'Estabelecimento'} (${dateStr})`;
+    const safePartner = PdfService.sanitizeField(partnerName) || 'Estabelecimento';
+    const safeDate = PdfService.sanitizeField(dateStr);
+    const title = `Agenda Diaria - ${safePartner} (${safeDate})`;
     const lines = [
-      `Data: ${formatFriendly(dateStr)}`,
+      `Data: ${formatFriendly(safeDate)}`,
       `Total de agendamentos: ${appointments.length}`,
       '------------------------------------------------------------',
     ];
 
     for (const appt of appointments) {
       lines.push(
-        `${appt.time_slot} | ${appt.item_name_snapshot} (${appt.duration_minutes_snapshot} min) | ${appt.client_name} | ${formatPriceCents(appt.price_cents_snapshot)} | ${appt.status}`
+        `${PdfService.sanitizeField(appt.time_slot)} | ${PdfService.sanitizeField(appt.item_name_snapshot)} (${Number(appt.duration_minutes_snapshot || 0)} min) | ${PdfService.sanitizeField(appt.client_name)} | ${formatPriceCents(appt.price_cents_snapshot)} | ${PdfService.sanitizeField(appt.status)}`
       );
     }
 
@@ -198,28 +263,70 @@ class PdfService {
   }
 
   /**
-   * Builds a daily product orders PDF buffer.
+   * Builds a daily product orders PDF buffer in pure ASCII (Doc 02 Section 5.2).
+   * Multi-line blocks include origin, phone, delivery mode, address, payment splits/change,
+   * notes, and after-hours flag.
    * @param {{ partnerName: string, dateStr: string, orders: Array<Record<string, any>> }} params
    */
   buildOrdersPdf({ partnerName, dateStr, orders = [] }) {
-    const title = `Pedidos - ${partnerName || 'Estabelecimento'} (${dateStr || 'Geral'})`;
+    const safePartner = PdfService.sanitizeField(partnerName) || 'Estabelecimento';
+    const safeDate = dateStr ? PdfService.sanitizeField(dateStr) : '';
+    const title = `Pedidos - ${safePartner} (${safeDate || 'Geral'})`;
     let totalConfirmedCents = 0;
     const lines = [
-      dateStr ? `Data: ${formatFriendly(dateStr)}` : 'Periodo: Geral',
+      safeDate ? `Data: ${formatFriendly(safeDate)}` : 'Periodo: Geral',
       `Total de pedidos: ${orders.length}`,
       '------------------------------------------------------------',
     ];
+
+    if (orders.length === 0) {
+      lines.push('Nenhum pedido registrado para este periodo.');
+    }
 
     for (const ord of orders) {
       if (ord.status !== 'CANCELLED') {
         totalConfirmedCents += Number(ord.total_cents || 0);
       }
+      const idShort = PdfService.sanitizeField(ord.id).slice(0, 8);
+      const phoneLabel = ord.customer_phone ? PdfService.sanitizeField(ord.customer_phone) : 'Sem telefone';
+      const originLabel = formatOriginAscii(ord.origin);
+      const deliveryLabel = formatDeliveryAscii(ord.delivery_type);
+      const paymentLabel = formatOrderPaymentAscii(ord);
       const itemsSummary = (ord.items || [])
-        .map((it) => `${it.qty}x ${it.name}`)
+        .map((it) => `${Number(it.qty || 0)}x ${PdfService.sanitizeField(it.name)}`)
         .join(', ');
+
       lines.push(
-        `#${ord.id} | ${ord.client_name} | ${itemsSummary} | ${formatPriceCents(ord.total_cents)} | ${ord.status}`
+        `#${idShort} | ${PdfService.sanitizeField(ord.client_name)} | ${phoneLabel} | ${formatPriceCents(ord.total_cents)} | ${PdfService.sanitizeField(ord.status)} | ${originLabel}`
       );
+      lines.push(`Itens: ${itemsSummary || '-'}`);
+      lines.push(`Modalidade: ${deliveryLabel} | Pagamento: ${paymentLabel}`);
+
+      if (ord.address) {
+        lines.push(`Endereco: ${PdfService.sanitizeField(ord.address)}`);
+        if (String(ord.delivery_type || '').toUpperCase() === 'DELIVERY') {
+          lines.push('Taxa de entrega: A combinar com a loja');
+        }
+      }
+      if (
+        ord.change_due_cents !== null &&
+        ord.change_due_cents !== undefined &&
+        Number(ord.change_due_cents) > 0 &&
+        ord.cash_tendered_cents != null
+      ) {
+        lines.push(
+          `Troco: Para ${formatPriceCents(ord.cash_tendered_cents)} -> levar ${formatPriceCents(ord.change_due_cents)}`
+        );
+      }
+      if (ord.notes) {
+        lines.push(`Obs: ${PdfService.sanitizeField(ord.notes)}`);
+      }
+      if (ord.after_hours_flag === true || Number(ord.after_hours_flag) === 1) {
+        lines.push(
+          `Fora do horario: atendimento a partir de ${PdfService.sanitizeField(ord.next_open_label) || 'proximo expediente'}`
+        );
+      }
+      lines.push('');
     }
 
     lines.push('------------------------------------------------------------');
@@ -236,31 +343,93 @@ class PdfService {
   }
 
   /**
-   * Builds a deterministic receipt PDF for a confirmed appointment or order.
-   * @param {{ kind: 'appointment' | 'order', partnerName: string, record: Record<string, any> }} params
+   * Builds a deterministic receipt PDF in pure ASCII for a confirmed appointment or order.
+   * @param {{ kind: 'appointment' | 'order', partnerName: string, record: Record<string, any>, storefrontConfig?: Record<string, any> | null }} params
    */
-  buildReceiptPdf({ kind, partnerName, record }) {
-    const lines = [`Estabelecimento: ${partnerName || 'Estabelecimento'}`];
+  buildReceiptPdf({ kind, partnerName, record, storefrontConfig = null }) {
+    const safePartner = PdfService.sanitizeField(partnerName) || 'Estabelecimento';
+    const lines = [`Estabelecimento: ${safePartner}`];
     let title = 'Comprovante';
 
     if (kind === 'appointment') {
-      title = `Comprovante de Agendamento - ${record.id}`;
-      lines.push(`Cliente: ${record.client_name}`);
-      lines.push(`Servico: ${record.item_name_snapshot}`);
+      title = `Comprovante de Agendamento - ${PdfService.sanitizeField(record.id)}`;
+      lines.push(`Cliente: ${PdfService.sanitizeField(record.client_name)}`);
+      if (record.customer_phone) {
+        lines.push(`Telefone: ${PdfService.sanitizeField(record.customer_phone)}`);
+      }
+      lines.push(`Servico: ${PdfService.sanitizeField(record.item_name_snapshot)}`);
       lines.push(`Data/Hora: ${formatFriendly(record.date_str, record.time_slot)}`);
-      lines.push(`Duracao: ${record.duration_minutes_snapshot} min`);
+      lines.push(`Duracao: ${Number(record.duration_minutes_snapshot || 0)} min`);
       lines.push(`Valor: ${formatPriceCents(record.price_cents_snapshot)}`);
-      lines.push(`Status: ${record.status}`);
+      lines.push(`Status: ${PdfService.sanitizeField(record.status)}`);
     } else {
-      title = `Comprovante de Pedido - ${record.id}`;
-      lines.push(`Cliente: ${record.client_name}`);
+      title = `Comprovante de Pedido - ${PdfService.sanitizeField(record.id)}`;
+      lines.push(`Cliente: ${PdfService.sanitizeField(record.client_name)}`);
+      if (record.customer_phone) {
+        lines.push(`Telefone: ${PdfService.sanitizeField(record.customer_phone)}`);
+      }
+      lines.push(`Origem: ${formatOriginAscii(record.origin)}`);
+      lines.push('Itens:');
       for (const item of record.items || []) {
         lines.push(
-          `- ${item.qty}x ${item.name} (${formatPriceCents(item.price_cents)} cada) = ${formatPriceCents(item.subtotal_cents ?? item.price_cents * item.qty)}`
+          `- ${Number(item.qty || 0)}x ${PdfService.sanitizeField(item.name)} (${formatPriceCents(item.price_cents)} cada) = ${formatPriceCents(item.subtotal_cents ?? item.price_cents * item.qty)}`
         );
       }
+      if (record.subtotal_cents !== undefined && record.subtotal_cents !== null) {
+        lines.push(`Subtotal dos Produtos: ${formatPriceCents(record.subtotal_cents)}`);
+      }
       lines.push(`Total: ${formatPriceCents(record.total_cents)}`);
-      lines.push(`Status: ${record.status}`);
+
+      if (record.delivery_type) {
+        lines.push(`Modalidade: ${formatDeliveryAscii(record.delivery_type)}`);
+      }
+      if (String(record.delivery_type || '').toUpperCase() === 'DELIVERY') {
+        if (record.address) {
+          lines.push(`Endereco: ${PdfService.sanitizeField(record.address)}`);
+        }
+        lines.push('Taxa de entrega: A combinar com a loja');
+      }
+
+      const paymentText = formatOrderPaymentAscii(record);
+      if (paymentText && paymentText !== 'Nao informado') {
+        lines.push(`Pagamento: ${PdfService.sanitizeField(paymentText)}`);
+      }
+
+      if (
+        record.change_due_cents !== null &&
+        record.change_due_cents !== undefined &&
+        Number(record.change_due_cents) > 0 &&
+        record.cash_tendered_cents != null
+      ) {
+        lines.push(
+          `Troco: Para ${formatPriceCents(record.cash_tendered_cents)} -> levar ${formatPriceCents(record.change_due_cents)}`
+        );
+      }
+
+      const hasPixSplit =
+        (Array.isArray(record.payment_splits) &&
+          record.payment_splits.some((s) => String(s?.method || '').toUpperCase() === 'PIX')) ||
+        String(record.payment_method || '').toUpperCase() === 'PIX';
+      const pixKey =
+        storefrontConfig?.pix_key || record.checkout_metadata?.pixKey || null;
+      const pixKeyType =
+        storefrontConfig?.pix_key_type || record.checkout_metadata?.pixKeyType || null;
+      if (hasPixSplit && pixKey) {
+        lines.push(
+          `Chave Pix da loja: ${PdfService.sanitizeField(pixKey)}${pixKeyType ? ` (${PdfService.sanitizeField(pixKeyType)})` : ''}`
+        );
+      }
+
+      if (record.notes) {
+        lines.push(`Observacoes: ${PdfService.sanitizeField(record.notes)}`);
+      }
+      lines.push(`Status: ${PdfService.sanitizeField(record.status)}`);
+
+      if (record.after_hours_flag === true || Number(record.after_hours_flag) === 1) {
+        lines.push(
+          `Aviso de Horario: Nossa loja fisica esta fechada no momento. Seu pedido foi registrado e sera atendido a partir de ${PdfService.sanitizeField(record.next_open_label) || 'nosso proximo expediente'}.`
+        );
+      }
     }
 
     const content = lines.join('\n');

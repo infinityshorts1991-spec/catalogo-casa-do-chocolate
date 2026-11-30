@@ -48,7 +48,7 @@ function resolveWorkingWindow(partner, dateStr) {
 
   if (Array.isArray(wh.weekly)) {
     const dayRule = wh.weekly.find((entry) => Number(entry.dayOfWeek) === wd);
-    if (!dayRule) {
+    if (!dayRule || dayRule.closed === true || dayRule.enabled === false) {
       return { configured: true, open: false, reason: 'CLOSED_DAY', weekday };
     }
     const start = normalizeTimeSlot(dayRule.open || '09:00') || '09:00';
@@ -158,7 +158,10 @@ class BookingService {
     if (!itemId) {
       throw new DomainError('VALIDATION_ERROR', 'itemId é obrigatório.');
     }
-    const item = this.catalogRepository.findById(itemId, { partnerId });
+    let item = this.catalogRepository.findById(itemId, { partnerId });
+    if (!item && typeof this.catalogRepository.findByShortCode === 'function') {
+      item = this.catalogRepository.findByShortCode(partnerId, itemId);
+    }
     if (!item) {
       throw new DomainError(
         'CATALOG_NOT_FOUND',
@@ -434,12 +437,26 @@ class BookingService {
       }
 
       try {
+        const basePriceCents = Number(item.price_cents);
+        const promoPriceCents =
+          item.promo_price_cents !== null && item.promo_price_cents !== undefined
+            ? Number(item.promo_price_cents)
+            : null;
+        const effectivePriceCents = Number(
+          item.effective_price_cents ??
+            (promoPriceCents !== null &&
+            promoPriceCents > 0 &&
+            promoPriceCents < basePriceCents
+              ? promoPriceCents
+              : basePriceCents)
+        );
+
         const appointment = this.appointmentRepository.create({
           partnerId,
           customerId,
           catalogItemId: item.id,
           itemNameSnapshot: item.name,
-          priceCentsSnapshot: Number(item.price_cents),
+          priceCentsSnapshot: effectivePriceCents,
           durationMinutesSnapshot: durationMinutes,
           clientName,
           customerPhone,

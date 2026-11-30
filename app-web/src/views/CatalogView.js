@@ -11,13 +11,44 @@ function escapeHtml(value) {
     .replace(/'/g, '&#39;');
 }
 
+function safeMediaUrl(raw) {
+  if (!raw || typeof raw !== 'string') return '';
+  const trimmed = raw.trim();
+  if (!trimmed || /[\x00-\x1F\x7F"'`()<>\\]/.test(trimmed)) return '';
+  if (trimmed.startsWith('//')) return '';
+  if (/^(?:\.\/|\/media\/|\/assets\/)[A-Za-z0-9_./-]+$/i.test(trimmed)) {
+    return trimmed.includes('..') ? '' : trimmed;
+  }
+  if (/^data:image\/(?:png|jpeg|jpg|webp);base64,[A-Za-z0-9+/=\s]+$/i.test(trimmed)) {
+    return trimmed;
+  }
+  if (/^https?:\/\//i.test(trimmed)) {
+    try {
+      const u = new URL(trimmed);
+      return u.protocol === 'http:' || u.protocol === 'https:' ? u.href : '';
+    } catch {
+      return '';
+    }
+  }
+  return '';
+}
+
 function formatPriceBrl(cents) {
   return `R$ ${(Number(cents || 0) / 100).toFixed(2).replace('.', ',')}`;
 }
 
+function formatCentsInput(cents) {
+  if (cents === null || cents === undefined || cents === '') return '';
+  const n = Number(cents);
+  if (!Number.isFinite(n)) return '';
+  return (n / 100).toFixed(2).replace('.', ',');
+}
+
 /**
- * CatalogView (Miolo): Dashboards dedicados de Serviços e Produtos com busca,
- * formulário de criação/edição e persistência offline-first via SyncQueue.
+ * CatalogView (Miolo): Catálogo Unificado de Serviços & Produtos (utilizado tanto na
+ * aba Catálogo quanto embutido na aba Vitrine Online). Suporta foto WebP, #shortCode,
+ * categoria estruturada, preço promocional, SKU, marca, estoque ilimitado vs. controlado,
+ * toggle rápido Esgotar/Disponibilizar e suporte integral a SERVICE com durationMinutes.
  */
 class CatalogView {
   constructor(ctx) {
@@ -25,7 +56,7 @@ class CatalogView {
   }
 
   getControls() {
-    const controls = ['list_items', 'create_item', 'deactivate_item'];
+    const controls = ['list_items', 'create_item', 'deactivate_item', 'toggle_sold_out'];
     if (this.ctx.uiMode === 'advanced') {
       controls.push('version_hash_inspector', 'export_catalog_data');
     }
@@ -40,8 +71,15 @@ class CatalogView {
       name: String(item.name || '').trim(),
       type: String(item.type || 'SERVICE').toUpperCase(),
       priceCents: Number(item.priceCents || 0),
+      promoPriceCents:
+        item.promoPriceCents !== undefined && item.promoPriceCents !== null
+          ? Number(item.promoPriceCents)
+          : null,
       durationMinutes: Number(item.durationMinutes || 30),
       category: item.category ? String(item.category).trim() : null,
+      categoryId: item.categoryId || null,
+      sku: item.sku || null,
+      brand: item.brand || null,
       description: item.description ? String(item.description).trim() : null,
       active: 1,
       updatedAt: Date.now(),
@@ -64,21 +102,34 @@ class CatalogView {
     return { ok: true, local: true };
   }
 
-  render(data = []) {
+  /**
+   * Renders the unified catalog inner panel (reusable inside StorefrontView).
+   * @param {Record<string, any> | Array<any>} data
+   * @param {{ embedded?: boolean, showBackButton?: boolean, navTarget?: string }} [options]
+   * @returns {string}
+   */
+  renderCatalogContent(data = {}, options = {}) {
     const mode = this.ctx.uiMode;
+    const embedded = Boolean(options.embedded);
+    const showBackButton = options.showBackButton !== false && !embedded;
     const isArray = Array.isArray(data);
     const rawItems = isArray ? data : Array.isArray(data.items) ? data.items : [];
+    const categories = !isArray && Array.isArray(data.categories) ? data.categories : [];
     const filterType = !isArray && data.filterType ? String(data.filterType).toUpperCase() : 'ALL';
     const searchQuery = !isArray && data.searchQuery ? String(data.searchQuery).trim().toLowerCase() : '';
     const formOpen = !isArray && Boolean(data.formOpen);
     const editingItem = !isArray && data.editingItem ? data.editingItem : null;
     const formError = !isArray && data.formError ? String(data.formError) : '';
+    const pendingPhotoPreview = !isArray ? data.pendingPhotoPreview || null : null;
+    const photoRemoved = !isArray ? Boolean(data.photoRemoved) : false;
 
     const filtered = rawItems.filter((it) => {
       const t = String(it.type || it.item_type || '').toUpperCase();
       if (filterType !== 'ALL' && t !== filterType) return false;
       if (searchQuery) {
-        const hay = `${it.name || ''} ${it.category || ''} ${it.description || ''}`.toLowerCase();
+        const codeText = it.shortCode || it.short_code || '';
+        const catName = it.categoryName || it.category_name || it.category || '';
+        const hay = `${it.name || ''} ${catName} ${it.description || ''} ${it.sku || ''} ${it.brand || ''} ${codeText}`.toLowerCase();
         if (!hay.includes(searchQuery)) return false;
       }
       return true;
@@ -86,11 +137,13 @@ class CatalogView {
 
     const isService = filterType === 'SERVICE';
     const isProduct = filterType === 'PRODUCT';
-    const title = isService
-      ? 'Painel de Serviços & Agendamentos'
-      : isProduct
-        ? 'Painel de Produtos & Pedidos de Compra'
-        : 'Catálogo de Serviços & Produtos';
+    const title = embedded
+      ? 'Catálogo Unificado da Vitrine'
+      : isService
+        ? 'Painel de Serviços & Agendamentos'
+        : isProduct
+          ? 'Painel de Produtos & Pedidos de Compra'
+          : 'Catálogo de Serviços & Produtos';
     const countLabel = isService
       ? `${filtered.length} Serviços`
       : isProduct
@@ -116,23 +169,43 @@ class CatalogView {
       ? String(editingItem.type || editingItem.item_type || 'SERVICE').toUpperCase()
       : isProduct
         ? 'PRODUCT'
-        : 'SERVICE';
+        : isService
+          ? 'SERVICE'
+          : 'PRODUCT';
     const formPriceBrl = editingItem
-      ? (Number(editingItem.priceCents ?? editingItem.price_cents ?? 0) / 100).toFixed(2).replace('.', ',')
+      ? formatCentsInput(editingItem.priceCents ?? editingItem.price_cents ?? 0)
+      : '';
+    const formPromoBrl = editingItem
+      ? formatCentsInput(editingItem.promoPriceCents ?? editingItem.promo_price_cents)
       : '';
     const formTrackStock = editingItem
       ? Number(editingItem.track_stock ?? (editingItem.trackStock ? 1 : 0)) === 1
       : false;
     const formStockQty =
-      editingItem && (editingItem.stockQuantity ?? editingItem.stock_quantity) !== null &&
+      editingItem &&
+      (editingItem.stockQuantity ?? editingItem.stock_quantity) !== null &&
       (editingItem.stockQuantity ?? editingItem.stock_quantity) !== undefined
         ? Number(editingItem.stockQuantity ?? editingItem.stock_quantity)
         : 0;
+    const editingCategoryId = editingItem ? editingItem.categoryId ?? editingItem.category_id ?? '' : '';
+    const existingPhotoUrl = editingItem && !photoRemoved ? editingItem.photoUrl ?? editingItem.photo_url ?? null : null;
+    const previewPhotoSrc = pendingPhotoPreview || existingPhotoUrl;
+
+    const categoryOptionsHtml = [
+      `<option value="">Sem categoria estruturada</option>`,
+      ...categories.map(
+        (c) =>
+          `<option value="${escapeHtml(c.id)}" ${String(editingCategoryId) === String(c.id) ? 'selected' : ''}>${escapeHtml(c.name)}</option>`
+      ),
+    ].join('');
 
     const formHtml = formOpen
       ? `<form class="autonmax-card" data-catalog-form="true" style="display:flex;flex-direction:column;gap:12px;">
            <input type="hidden" name="itemId" value="${escapeHtml(editingItem?.id || '')}" />
-           <h3 style="margin:0;font-family:var(--font-heading);">${editingItem ? 'Editar Item' : addLabel}</h3>
+           <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+             <h3 style="margin:0;font-family:var(--font-heading);">${editingItem ? 'Editar Item' : addLabel}</h3>
+             ${editingItem?.shortCode || editingItem?.short_code ? `<span class="sf-short-code">Código #${escapeHtml(editingItem.shortCode || editingItem.short_code)}</span>` : ''}
+           </div>
            <input type="text" name="name" class="dark-input" placeholder="Nome *" value="${escapeHtml(editingItem?.name || '')}" required />
            <div class="pme-v2-grid">
              <select name="type" class="dark-input">
@@ -142,10 +215,20 @@ class CatalogView {
              <input type="text" name="priceBrl" class="dark-input" placeholder="Preço R$ (ex: 50,00)" value="${escapeHtml(formPriceBrl)}" required />
            </div>
            <div class="pme-v2-grid">
+             <input type="text" name="promoPriceBrl" class="dark-input" placeholder="Preço Promocional R$ (opcional)" value="${escapeHtml(formPromoBrl)}" />
+             <select name="categoryId" class="dark-input" aria-label="Categoria da vitrine">
+               ${categoryOptionsHtml}
+             </select>
+           </div>
+           <div class="pme-v2-grid">
              <div data-catalog-duration-wrap="true" style="display:${defaultFormType === 'SERVICE' ? 'block' : 'none'};">
                <input type="number" name="durationMinutes" class="dark-input" min="10" max="480" value="${Number(editingItem?.durationMinutes ?? editingItem?.duration_minutes ?? 30)}" placeholder="Duração (min)" />
              </div>
-             <input type="text" name="category" class="dark-input" placeholder="Categoria" value="${escapeHtml(editingItem?.category || '')}" />
+             <input type="text" name="category" class="dark-input" placeholder="Rótulo / Categoria livre" value="${escapeHtml(editingItem?.category || '')}" />
+           </div>
+           <div class="pme-v2-grid">
+             <input type="text" name="sku" class="dark-input" placeholder="SKU / Referência (opcional)" value="${escapeHtml(editingItem?.sku || '')}" />
+             <input type="text" name="brand" class="dark-input" placeholder="Marca / Fabricante (opcional)" value="${escapeHtml(editingItem?.brand || '')}" />
            </div>
            <div style="display:${defaultFormType === 'PRODUCT' ? 'flex' : 'none'};align-items:center;gap:12px;flex-wrap:wrap;" data-catalog-stock-row="true">
              <input type="number" name="stockQuantity" class="dark-input" style="flex:1;min-width:140px;" min="0" value="${formStockQty}" placeholder="Quantidade em estoque" ${formTrackStock ? '' : 'disabled'} />
@@ -157,9 +240,19 @@ class CatalogView {
                <span data-catalog-stock-label="true" style="font-size:0.9rem;color:var(--color-text-muted);">${formTrackStock ? 'Estoque controlado' : 'Estoque ilimitado (Software/Digital)'}</span>
              </label>
            </div>
-           <textarea name="description" class="dark-input" rows="3" placeholder="Descrição / Detalhes para o Max">${escapeHtml(editingItem?.description || '')}</textarea>
+           <div style="display:flex;flex-direction:column;gap:8px;">
+             <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+               <label class="exec-action-btn" style="cursor:pointer;">
+                 ${icon('image', { size: 16 })} <span>${previewPhotoSrc ? 'Trocar Foto (WebP)' : 'Adicionar Foto (WebP)'}</span>
+                 <input type="file" accept="image/png,image/jpeg,image/webp" style="display:none;" data-catalog-photo-file="true" />
+               </label>
+               ${previewPhotoSrc ? `<button type="button" class="logout-btn" data-catalog-remove-photo="true">${icon('trash-2', { size: 15 })} <span>Remover Foto</span></button>` : ''}
+             </div>
+             ${safeMediaUrl(previewPhotoSrc) ? `<div class="sf-media-preview-box"><img src="${escapeHtml(safeMediaUrl(previewPhotoSrc))}" alt="Prévia da foto" /><span style="font-size:0.84rem;color:var(--color-text-muted);">${pendingPhotoPreview ? 'Nova imagem comprimida em WebP — será enviada ao salvar.' : 'Foto atual salva na vitrine.'}</span></div>` : ''}
+           </div>
+           <textarea name="description" class="dark-input" rows="3" placeholder="Descrição / Detalhes para o Max e Vitrine">${escapeHtml(editingItem?.description || '')}</textarea>
            ${formError ? `<p class="auth-feedback error" data-catalog-error="true">${escapeHtml(formError)}</p>` : ''}
-           <div style="display:flex;gap:10px;justify-content:flex-end;">
+           <div style="display:flex;gap:10px;justify-content:flex-end;flex-wrap:wrap;">
              <button type="button" class="exec-action-btn" data-catalog-action="close-form">Cancelar</button>
              <button type="submit" class="exec-action-btn primary glow-neon">${icon('save', { size: 16 })} <span>Salvar Item</span></button>
            </div>
@@ -170,7 +263,13 @@ class CatalogView {
       ? filtered
           .map((it) => {
             const itType = String(it.type || it.item_type || 'SERVICE').toUpperCase();
-            const price = formatPriceBrl(it.priceCents ?? it.price_cents ?? 0);
+            const baseCents = Number(it.priceCents ?? it.price_cents ?? 0);
+            const rawPromo = it.promoPriceCents ?? it.promo_price_cents;
+            const promoCents =
+              rawPromo !== null && rawPromo !== undefined ? Number(rawPromo) : null;
+            const hasPromo =
+              promoCents !== null && promoCents > 0 && promoCents < baseCents;
+            const effectiveCents = hasPromo ? promoCents : baseCents;
             const dur = Number(it.durationMinutes ?? it.duration_minutes ?? 0);
             const trackStock = Number(it.track_stock ?? (it.trackStock ? 1 : 0)) === 1;
             const stockQty = it.stockQuantity ?? it.stock_quantity;
@@ -180,20 +279,46 @@ class CatalogView {
                   ? `Estoque: ${Number(stockQty || 0)} un`
                   : 'Estoque: Ilimitado'
                 : '';
+            const shortCode = it.shortCode || it.short_code || null;
+            const photoUrl = safeMediaUrl(it.photoUrl || it.photo_url || null);
+            const categoryLabel =
+              it.categoryName || it.category_name || it.category || itType;
+            const isManualSoldOut = Boolean(
+              it.manualSoldOut ?? Number(it.manual_sold_out ?? 0) === 1
+            );
+            const isSoldOut = Boolean(it.isSoldOut ?? it.is_sold_out ?? isManualSoldOut);
+            const metaLine = [
+              it.sku ? `SKU: ${escapeHtml(it.sku)}` : '',
+              it.brand ? `Marca: ${escapeHtml(it.brand)}` : '',
+            ]
+              .filter(Boolean)
+              .join(' • ');
+
             return `<div class="knowledge-card" style="display:flex;flex-direction:column;justify-content:space-between;margin-bottom:0;">
                       <div>
-                        <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:8px;margin-bottom:8px;">
-                          <h4 style="margin:0;">${escapeHtml(it.name)}</h4>
-                          <span class="autonmax-status-badge">${escapeHtml(it.category || itType)}</span>
+                        ${
+                          photoUrl
+                            ? `<div class="sf-catalog-thumb"><img src="${escapeHtml(photoUrl)}" alt="${escapeHtml(it.name)}" /></div>`
+                            : ''
+                        }
+                        <div class="sf-card-badges">
+                          ${shortCode ? `<span class="sf-short-code">#${escapeHtml(shortCode)}</span>` : ''}
+                          <span class="autonmax-status-badge">${escapeHtml(categoryLabel)}</span>
+                          ${hasPromo ? `<span class="sf-promo-pill">${icon('percent', { size: 12 })} OFERTA</span>` : ''}
+                          ${isSoldOut ? `<span class="sf-soldout-pill">Esgotado</span>` : ''}
                         </div>
-                        <div style="display:flex;gap:10px;align-items:center;margin-bottom:8px;color:var(--color-primary);font-weight:700;flex-wrap:wrap;">
-                          <span>${price}</span>
+                        <h4 style="margin:0 0 6px;">${escapeHtml(it.name)}</h4>
+                        ${metaLine ? `<div style="font-size:0.8rem;color:var(--color-text-muted);margin-bottom:6px;">${metaLine}</div>` : ''}
+                        <div style="display:flex;gap:10px;align-items:baseline;margin-bottom:8px;color:var(--color-primary);font-weight:700;flex-wrap:wrap;">
+                          ${hasPromo ? `<span class="sf-price-old">${formatPriceBrl(baseCents)}</span>` : ''}
+                          <span>${formatPriceBrl(effectiveCents)}</span>
                           ${itType === 'SERVICE' && dur > 0 ? `<span style="color:var(--color-text-muted);font-weight:500;">${dur} min</span>` : ''}
                           ${stockText ? `<span class="autonmax-status-badge">${stockText}</span>` : ''}
                         </div>
                         <p style="margin:0 0 12px;color:var(--color-text-muted);font-size:0.9rem;">${escapeHtml(it.description || 'Sem descrição.')}</p>
                       </div>
-                      <div style="display:flex;gap:8px;justify-content:flex-end;">
+                      <div style="display:flex;gap:8px;justify-content:flex-end;flex-wrap:wrap;">
+                        <button type="button" class="exec-action-btn" data-catalog-soldout="${escapeHtml(it.id)}" data-soldout-next="${isManualSoldOut ? '0' : '1'}">${isManualSoldOut ? 'Disponibilizar' : 'Esgotar'}</button>
                         <button type="button" class="exec-action-btn" data-catalog-edit="${escapeHtml(it.id)}">Editar</button>
                         <button type="button" class="logout-btn" data-catalog-delete="${escapeHtml(it.id)}">${icon('trash-2', { size: 15 })} <span>Excluir</span></button>
                       </div>
@@ -210,14 +335,15 @@ class CatalogView {
                <button type="button" class="autonmax-btn" data-action="export-catalog">Exportar Catálogo</button>
              </div>
              <table class="autonmax-table">
-               <thead><tr><th>Nome</th><th>Tipo</th><th>Valor</th><th>Hash</th></tr></thead>
+               <thead><tr><th>Código</th><th>Nome</th><th>Tipo</th><th>Valor</th><th>Hash</th></tr></thead>
                <tbody>
                  ${filtered
                    .map(
                      (it) => `<tr>
+                       <td data-label="Código">${escapeHtml(it.shortCode || it.short_code || '-')}</td>
                        <td data-label="Nome">${escapeHtml(it.name)}</td>
                        <td data-label="Tipo">${escapeHtml(it.type || it.item_type)}</td>
-                       <td data-label="Valor">${formatPriceBrl(it.priceCents ?? it.price_cents ?? 0)}</td>
+                       <td data-label="Valor">${formatPriceBrl(it.effectivePriceCents ?? it.effective_price_cents ?? it.priceCents ?? it.price_cents ?? 0)}</td>
                        <td data-label="Hash">${escapeHtml(it.versionHash || it.version_hash || '-')}</td>
                      </tr>`
                    )
@@ -227,10 +353,13 @@ class CatalogView {
            </div>`
         : '';
 
+    const navAttrName = embedded ? 'data-sf-catalog-filter' : 'data-nav-catalog';
+
     return [
-      `<section data-view="catalog" data-ui-mode="${mode}" data-catalog-filter="${filterType}">`,
       `  <div class="subview-header">`,
-      `    <button type="button" class="exec-action-btn" data-nav-view="dashboard">${icon('arrow-left', { size: 16 })} <span>Voltar ao Painel PME</span></button>`,
+      showBackButton
+        ? `    <button type="button" class="exec-action-btn" data-nav-view="dashboard">${icon('arrow-left', { size: 16 })} <span>Voltar ao Painel PME</span></button>`
+        : '',
       `    <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">`,
       `      <h2 style="margin:0;font-family:var(--font-heading);">${title}</h2>`,
       `      <span class="autonmax-status-badge">${countLabel}</span>`,
@@ -239,18 +368,28 @@ class CatalogView {
       `  </div>`,
       ruleBanner,
       `  <div style="display:flex;gap:10px;margin-bottom:16px;flex-wrap:wrap;align-items:center;">`,
-      `    <input type="text" class="dark-input" style="flex:1;min-width:220px;" data-catalog-search="true" value="${escapeHtml(searchQuery)}" placeholder="Buscar por nome ou categoria..." />`,
-      `    <button type="button" class="exec-action-btn${filterType === 'SERVICE' ? ' primary' : ''}" data-nav-catalog="SERVICE">Serviços</button>`,
-      `    <button type="button" class="exec-action-btn${filterType === 'PRODUCT' ? ' primary' : ''}" data-nav-catalog="PRODUCT">Produtos</button>`,
-      `    <button type="button" class="exec-action-btn${filterType === 'ALL' ? ' primary' : ''}" data-nav-catalog="ALL">Todos</button>`,
+      `    <input type="text" class="dark-input" style="flex:1;min-width:220px;" data-catalog-search="true" value="${escapeHtml(searchQuery)}" placeholder="Buscar por nome, marca, SKU, #código ou categoria..." />`,
+      `    <button type="button" class="exec-action-btn${filterType === 'SERVICE' ? ' primary' : ''}" ${navAttrName}="SERVICE">Serviços</button>`,
+      `    <button type="button" class="exec-action-btn${filterType === 'PRODUCT' ? ' primary' : ''}" ${navAttrName}="PRODUCT">Produtos</button>`,
+      `    <button type="button" class="exec-action-btn${filterType === 'ALL' ? ' primary' : ''}" ${navAttrName}="ALL">Todos</button>`,
       `  </div>`,
       formHtml,
       `  <div class="catalog-cards-grid">${cardsHtml}</div>`,
       advancedTable,
-      `</section>`,
     ]
       .filter(Boolean)
       .join('\n');
+  }
+
+  render(data = []) {
+    const mode = this.ctx.uiMode;
+    const isArray = Array.isArray(data);
+    const filterType = !isArray && data.filterType ? String(data.filterType).toUpperCase() : 'ALL';
+    return [
+      `<section data-view="catalog" data-ui-mode="${mode}" data-catalog-filter="${filterType}">`,
+      this.renderCatalogContent(data, { embedded: false, showBackButton: true }),
+      `</section>`,
+    ].join('\n');
   }
 }
 

@@ -22,9 +22,13 @@ function createOrderRoutes(deps) {
       handler: async ({ params, query, sendOk }) => {
         const status = query.get('status') || undefined;
         const dateFilter = query.get('date') || null;
+        const originFilter = query.get('origin') || null;
         let rows = orderService.listOrders(params.partnerId, { status, limit: 500 });
         if (dateFilter) {
           rows = rows.filter((o) => String(o.created_at || '').startsWith(dateFilter));
+        }
+        if (originFilter) {
+          rows = rows.filter((o) => String(o.origin || '') === originFilter);
         }
         return sendOk(rows);
       },
@@ -53,7 +57,15 @@ function createOrderRoutes(deps) {
         if (!partner) {
           return sendError(404, 'PARTNER_NOT_FOUND', 'Parceiro não encontrado.');
         }
-        const dateStr = query.get('date') || nowSP().dateStr;
+        const rawDate = query.get('date');
+        if (rawDate !== null && rawDate !== '' && !/^\d{4}-\d{2}-\d{2}$/.test(String(rawDate).trim())) {
+          return sendError(
+            400,
+            'VALIDATION_ERROR',
+            'Parâmetro date inválido. Esperado formato YYYY-MM-DD.'
+          );
+        }
+        const dateStr = rawDate ? String(rawDate).trim() : nowSP().dateStr;
         const orders = orderService
           .listOrders(params.partnerId, { limit: 500 })
           .filter((o) => String(o.created_at || '').startsWith(dateStr));
@@ -67,6 +79,7 @@ function createOrderRoutes(deps) {
           'Content-Type': 'application/pdf',
           'Content-Disposition': `inline; filename="pedidos_${dateStr}.pdf"`,
           'Content-Length': buffer.length,
+          'X-Content-Type-Options': 'nosniff',
         });
         res.end(buffer);
       },
@@ -92,9 +105,13 @@ function createOrderRoutes(deps) {
           customerPhone: body.customerPhone ?? body.customer_phone ?? null,
           customerId: body.customerId ?? body.customer_id ?? null,
           paymentMethod: body.paymentMethod ?? body.payment_method ?? null,
+          paymentSplits: body.paymentSplits ?? body.payment_splits ?? null,
           deliveryType: body.deliveryType ?? body.delivery_type ?? null,
           address: body.address ?? null,
           notes: body.notes ?? null,
+          origin: body.origin ?? 'PANEL_MANUAL',
+          strictCheckout: Boolean(body.strictCheckout ?? body.strict_checkout ?? false),
+          checkoutMetadata: body.checkoutMetadata ?? body.checkout_metadata ?? {},
           confirmed: body.confirmed !== undefined ? body.confirmed : true,
           idempotencyKey: idempotencyKey ? String(idempotencyKey) : null,
         });

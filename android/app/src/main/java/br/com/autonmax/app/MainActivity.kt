@@ -58,7 +58,11 @@ class MainActivity : AppCompatActivity() {
             domStorageEnabled = true
             databaseEnabled = true
             allowFileAccess = false
-            allowContentAccess = true
+            allowContentAccess = false
+            @Suppress("DEPRECATION")
+            allowFileAccessFromFileURLs = false
+            @Suppress("DEPRECATION")
+            allowUniversalAccessFromFileURLs = false
             mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
             mediaPlaybackRequiresUserGesture = false
             userAgentString = "$userAgentString AutonmaxAndroid/1.0"
@@ -72,6 +76,9 @@ class MainActivity : AppCompatActivity() {
                 val url = request.url
                 if (url.scheme == "https" && url.host == "localhost") {
                     val path = url.path ?: "/"
+                    if (path.contains("..") || path.contains("\\")) {
+                        return WebResourceResponse("text/plain", "utf-8", 403, "Forbidden", emptyMap(), null)
+                    }
                     val mapped = if (path == "/" || path.isEmpty()) {
                         Uri.parse("https://localhost/public/index.html")
                     } else if (!path.startsWith("/public/")) {
@@ -96,14 +103,16 @@ class MainActivity : AppCompatActivity() {
                 request: WebResourceRequest
             ): Boolean {
                 val url = request.url
-                if (url.scheme == "https" && url.host == "localhost") {
+                val scheme = url.scheme?.lowercase() ?: ""
+                if (scheme == "https" && url.host == "localhost") {
                     return false
                 }
-                if (url.scheme == "http" || url.scheme == "https") {
+                if (scheme == "http" || scheme == "https") {
                     startActivity(Intent(Intent.ACTION_VIEW, url))
                     return true
                 }
-                return false
+                // Explicitly block intent://, file://, content://, javascript:, data:, vbscript:
+                return true
             }
         }
 

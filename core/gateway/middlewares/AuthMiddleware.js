@@ -131,7 +131,8 @@ class AuthMiddleware {
 
   /**
    * Determines whether a route is exempt from authentication.
-   * Exempt: GET /health, POST /api/v1/auth/register, POST /api/v1/auth/login.
+   * Exempt: GET /health, POST /api/v1/auth/register, POST /api/v1/auth/login,
+   * and public storefront / media GET & HEAD routes.
    * @param {string} method
    * @param {string} pathname
    * @returns {boolean}
@@ -140,6 +141,12 @@ class AuthMiddleware {
     if (method === 'GET' && pathname === '/health') return true;
     if (method === 'POST' && pathname === '/api/v1/auth/register') return true;
     if (method === 'POST' && pathname === '/api/v1/auth/login') return true;
+    if (method === 'GET' || method === 'HEAD') {
+      if (/^\/loja\/[^/]+$/.test(pathname)) return true;
+      if (/^\/storefront\/.+$/.test(pathname)) return true;
+      if (/^\/api\/v1\/public\/store\/[^/]+\/(?:config|catalog)$/.test(pathname)) return true;
+      if (/^\/media\/[^/]+\/(?:products|cover|logo)\/[^/]+$/.test(pathname)) return true;
+    }
     return false;
   }
 

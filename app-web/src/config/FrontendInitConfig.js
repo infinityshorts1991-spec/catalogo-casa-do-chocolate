@@ -5,6 +5,7 @@ const { SyncQueue } = require('../sync/SyncQueue');
 const { OperationalStatusBadge } = require('../components/OperationalStatusBadge');
 const { AppShell } = require('../shell/AppShell');
 const { DashboardView } = require('../views/DashboardView');
+const { StorefrontView } = require('../views/StorefrontView');
 const { CatalogView } = require('../views/CatalogView');
 const { AppointmentsView } = require('../views/AppointmentsView');
 const { OrdersView } = require('../views/OrdersView');
@@ -105,6 +106,7 @@ function mountAutonmaxUI(container, config = {}) {
 
   const views = {
     dashboard: new DashboardView(ctx),
+    storefront: new StorefrontView(ctx),
     catalog: new CatalogView(ctx),
     appointments: new AppointmentsView(ctx),
     orders: new OrdersView(ctx),

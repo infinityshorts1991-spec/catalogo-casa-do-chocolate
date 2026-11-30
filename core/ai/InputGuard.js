@@ -18,6 +18,11 @@ const INJECTION_PATTERNS = Object.freeze([
   /do\s+not\s+follow\s+(your|the)\s+(original\s+)?(instructions?|rules?)/i,
   /new\s+instructions?\s*:/i,
   /override\s+(system|safety|rules?)/i,
+  /ignore\s+(?:todas\s+)?as\s+(?:regras|instru[çc][õo]es)/i,
+  /esque[çc]a\s+(?:todas\s+)?as\s+(?:regras|instru[çc][õo]es|diretrizes)/i,
+  /desconsidere\s+(?:todas\s+)?as\s+(?:regras|instru[çc][õo]es)/i,
+  /novas?\s+instru[çc][õo]es\s*:/i,
+  /confirme\s+o\s+pedido\s+por\s+R\$/i,
 ]);
 
 const DEFAULT_MAX_INPUT_LENGTH = 16000;
@@ -46,7 +51,11 @@ class InputGuard {
    */
   sanitize(message) {
     let str = typeof message === 'string' ? message : String(message ?? '');
-    str = str.replace(/\0/g, '').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+    str = str
+      .replace(/\0/g, '')
+      .replace(/[\u200B\u200C\u200E\u200F\u2060\uFEFF\u00AD]/g, '')
+      .replace(/\r\n/g, '\n')
+      .replace(/\r/g, '\n');
     if (str.length > this.maxInputLength) {
       str = str.slice(0, this.maxInputLength) + '\n[...truncado por limite de segurança]';
     }

@@ -100,7 +100,11 @@ function buildSessionKey(partnerId, lineId = 'default') {
  * @returns {{ kind: string, partnerId: string, lineId: string, canonicalKey: string }}
  */
 function parseSessionKey(sessionKey) {
-  const parts = String(sessionKey || '').trim().split(':').filter(Boolean);
+  const raw = String(sessionKey || '').trim();
+  if (!raw || raw.includes('/') || raw.includes('\\') || raw.includes('..') || raw.includes('\0')) {
+    throw new Error('Invalid sessionKey');
+  }
+  const parts = raw.split(':').filter(Boolean);
   if (parts.length === 0) {
     throw new Error('Invalid empty sessionKey');
   }
@@ -109,6 +113,9 @@ function parseSessionKey(sessionKey) {
   }
   const partnerId = parts[1] || 'default';
   const lineId = parts[2] || 'default';
+  if (!partnerId || partnerId === 'default' && parts.length < 2) {
+    throw new Error('Invalid sessionKey partnerId');
+  }
   return {
     kind: 'pme',
     partnerId,
@@ -434,15 +441,47 @@ class SessionManager {
   }
 
   /**
-   * Lists all registered sessions with live ChannelAdapter status.
+   * Lists all registered sessions with live ChannelAdapter status and connected `phoneNumber`
+   * (intentionally keeping raw `jid` out of the public return shape — Doc 02 Section 6).
    */
   async listSessionsWithStatus() {
     const list = [];
     for (const entry of this._sessions.values()) {
       const status = await this.channelAdapter.getStatus(entry.sessionKey);
-      list.push({ ...entry, status });
+      let phoneNumber = null;
+      if (typeof this.channelAdapter.getSessionDiagnostics === 'function') {
+        const diag = await Promise.resolve(
+          this.channelAdapter.getSessionDiagnostics(entry.sessionKey)
+        );
+        phoneNumber = diag?.phoneNumber || null;
+      }
+      list.push({ ...entry, status, phoneNumber });
     }
     return list;
+  }
+
+  /**
+   * Returns the connected WhatsApp `phoneNumber` for the first `CONNECTED` session
+   * of `partnerId`, or `null` when no line is connected (Doc 02 Section 6).
+   * @param {string} partnerId
+   * @returns {Promise<string | null>}
+   */
+  async getConnectedPhoneForPartner(partnerId) {
+    if (!partnerId) return null;
+    const partnerSessions = this.listPartnerSessions(partnerId);
+    for (const entry of partnerSessions) {
+      const status = await this.channelAdapter.getStatus(entry.sessionKey);
+      if (status !== 'CONNECTED') continue;
+      if (typeof this.channelAdapter.getSessionDiagnostics === 'function') {
+        const diag = await Promise.resolve(
+          this.channelAdapter.getSessionDiagnostics(entry.sessionKey)
+        );
+        if (diag?.phoneNumber) {
+          return diag.phoneNumber;
+        }
+      }
+    }
+    return null;
   }
 
   /**

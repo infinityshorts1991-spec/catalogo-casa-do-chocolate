@@ -32,6 +32,16 @@ services:
         value: /var/data/autonmax.db
       - key: SESSIONS_DIR
         value: /var/data/sessions
+      - key: MEDIA_DIR
+        value: /var/data/media
+      - key: PUBLIC_BASE_URL
+        sync: false
+      - key: STOREFRONT_RATE_LIMIT_PER_MIN
+        value: "120"
+      - key: STOREFRONT_MEDIA_RATE_LIMIT_PER_MIN
+        value: "300"
+      - key: TRUST_PROXY
+        value: "true"
       - key: ADMIN_EMAIL
         sync: false
       - key: ADMIN_PASSWORD

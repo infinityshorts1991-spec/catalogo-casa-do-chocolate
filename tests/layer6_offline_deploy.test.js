@@ -273,8 +273,8 @@ describe('Layer 6 — Interface Híbrida Offline-First (SPA/PWA + Capacitor) & D
       assert.equal(advancedControls.includes('prompt_editor'), true);
       assert.equal(embedded.html.includes('data-advanced-panel="true"'), true);
 
-      // Navigate across all 6 views cleanly
-      for (const viewId of ['catalog', 'appointments', 'orders', 'conversations', 'channel']) {
+      // Navigate across all 7 views cleanly
+      for (const viewId of ['storefront', 'catalog', 'appointments', 'orders', 'conversations', 'channel']) {
         embedded.navigate(viewId);
         assert.equal(embedded.html.includes(`data-view="${viewId}"`), true);
       }
@@ -306,7 +306,7 @@ describe('Layer 6 — Interface Híbrida Offline-First (SPA/PWA + Capacitor) & D
         }
       }
     }
-    assert.equal(files.length, 10, 'Expected 6 views + 4 component files');
+    assert.equal(files.length, 11, 'Expected 7 views + 4 component files');
 
     const hexColorRe = /#[0-9a-fA-F]{3,8}\b/;
     const runtimeImportRe = /@capacitor\/|indexedDB|localStorage/i;

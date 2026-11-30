@@ -7,8 +7,10 @@ const VALID_ITEM_TYPES = new Set(['SERVICE', 'PRODUCT']);
 
 /**
  * Computes canonical SHA-256 hash for a catalog item:
- * SHA256(id|item_type|name|description|price_cents|duration_minutes)
- * @param {{ id: string, itemType: string, name: string, description: string, priceCents: number, durationMinutes: number }} fields
+ * - Legacy compatible when promoPriceCents == null:
+ *   SHA256(id|item_type|name|description|price_cents|duration_minutes)
+ * - Includes |promo:${promoPriceCents} when promoPriceCents != null
+ * @param {{ id: string, itemType: string, name: string, description: string, priceCents: number, durationMinutes: number, promoPriceCents?: number | null }} fields
  * @returns {string}
  */
 function computeVersionHash({
@@ -18,14 +20,76 @@ function computeVersionHash({
   description,
   priceCents,
   durationMinutes,
+  promoPriceCents = null,
 }) {
-  const canonical = `${id}|${itemType}|${name}|${description}|${priceCents}|${durationMinutes}`;
+  const base = `${id}|${itemType}|${name}|${description}|${priceCents}|${durationMinutes}`;
+  const canonical =
+    promoPriceCents !== null && promoPriceCents !== undefined
+      ? `${base}|promo:${promoPriceCents}`
+      : base;
   return crypto.createHash('sha256').update(canonical).digest('hex');
 }
 
 /**
+ * Hydrates a catalog_items row with computed effective_price_cents, is_sold_out, and category_name.
+ * @param {Record<string, unknown> | null | undefined} row
+ */
+function hydrateItem(row) {
+  const plain = DatabaseManager.toPlain(row);
+  if (!plain) return null;
+
+  const priceCents = Number(plain.price_cents);
+  const promoPriceCents =
+    plain.promo_price_cents !== null && plain.promo_price_cents !== undefined
+      ? Number(plain.promo_price_cents)
+      : null;
+  const effectivePriceCents =
+    promoPriceCents !== null && promoPriceCents > 0 && promoPriceCents < priceCents
+      ? promoPriceCents
+      : priceCents;
+  const trackStock = Number(plain.track_stock ?? 0);
+  const stockQuantity =
+    plain.stock_quantity !== null && plain.stock_quantity !== undefined
+      ? Number(plain.stock_quantity)
+      : null;
+  const manualSoldOut = Number(plain.manual_sold_out ?? 0);
+  const isSoldOut = Boolean(
+    manualSoldOut === 1 || (trackStock === 1 && (stockQuantity ?? 0) <= 0)
+  );
+
+  return {
+    ...plain,
+    price_cents: priceCents,
+    promo_price_cents: promoPriceCents,
+    effective_price_cents: effectivePriceCents,
+    duration_minutes: Number(plain.duration_minutes ?? 30),
+    active: Number(plain.active ?? 1),
+    track_stock: trackStock,
+    stock_quantity: stockQuantity,
+    manual_sold_out: manualSoldOut,
+    is_sold_out: isSoldOut,
+    category_name: plain.category_name ?? null,
+  };
+}
+
+function normalizeOptionalString(val) {
+  if (val === undefined || val === null) return null;
+  const trimmed = String(val).trim();
+  return trimmed === '' ? null : trimmed;
+}
+
+function normalizePromoPriceCents(raw) {
+  if (raw === undefined || raw === null || raw === '') return null;
+  const num = Number(raw);
+  if (!Number.isInteger(num) || num <= 0) {
+    throw new Error(`promo_price_cents must be a positive integer or null, got: ${raw}`);
+  }
+  return num;
+}
+
+/**
  * Repository for catalog products and services (`catalog_items`) with canonical
- * SHA-256 version hashing and soft-delete preservation.
+ * SHA-256 version hashing, short codes, categories, promotional pricing, and soft-delete.
  */
 class CatalogRepository {
   /**
@@ -53,11 +117,49 @@ class CatalogRepository {
       description: fields.description ?? '',
       priceCents: fields.priceCents ?? fields.price_cents,
       durationMinutes: fields.durationMinutes ?? fields.duration_minutes ?? 30,
+      promoPriceCents: fields.promoPriceCents ?? fields.promo_price_cents ?? null,
     });
   }
 
   /**
-   * Creates a new catalog item and computes its canonical version_hash.
+   * Generates the next unique short_code (`P01`.. / `S01`..) for a partner inside a transaction.
+   * @param {import('node:sqlite').DatabaseSync} db
+   * @param {string} partnerId
+   * @param {'PRODUCT' | 'SERVICE'} itemType
+   * @returns {string}
+   * @private
+   */
+  _nextShortCode(db, partnerId, itemType) {
+    const prefix = itemType === 'SERVICE' ? 'S' : 'P';
+    const existingRows = db
+      .prepare('SELECT short_code FROM catalog_items WHERE partner_id = ? AND short_code IS NOT NULL')
+      .all(partnerId);
+
+    const used = new Set();
+    let maxSeq = 0;
+    const prefixRe = new RegExp(`^${prefix}(\\d+)$`);
+
+    for (const row of existingRows) {
+      const code = String(row.short_code).toUpperCase();
+      used.add(code);
+      const m = prefixRe.exec(code);
+      if (m) {
+        const n = Number(m[1]);
+        if (n > maxSeq) maxSeq = n;
+      }
+    }
+
+    let seq = maxSeq + 1;
+    let candidate = `${prefix}${String(seq).padStart(2, '0')}`;
+    while (used.has(candidate)) {
+      seq += 1;
+      candidate = `${prefix}${String(seq).padStart(2, '0')}`;
+    }
+    return candidate;
+  }
+
+  /**
+   * Creates a new catalog item and computes its canonical version_hash and short_code.
    * @param {Record<string, unknown>} data
    */
   create(data) {
@@ -87,6 +189,18 @@ class CatalogRepository {
           ? 0
           : null;
 
+    const explicitShortCode = normalizeOptionalString(data.shortCode ?? data.short_code);
+    const sku = normalizeOptionalString(data.sku);
+    const brand = normalizeOptionalString(data.brand);
+    const categoryId = normalizeOptionalString(data.categoryId ?? data.category_id);
+    const photoUrl = normalizeOptionalString(data.photoUrl ?? data.photo_url);
+    const promoPriceCents = normalizePromoPriceCents(
+      data.promoPriceCents ?? data.promo_price_cents
+    );
+    const manualSoldOut = Number(
+      Boolean(data.manualSoldOut ?? data.manual_sold_out ?? false)
+    );
+
     if (!partnerId || !name) {
       throw new Error('CatalogRepository.create requires partnerId and name');
     }
@@ -107,17 +221,34 @@ class CatalogRepository {
       description,
       priceCents,
       durationMinutes,
+      promoPriceCents,
     });
 
-    this._db()
-      .prepare(
+    return DatabaseManager.runInTransaction(this.dbOrManager, (db) => {
+      if (categoryId) {
+        const ownedCat = db
+          .prepare('SELECT id FROM storefront_categories WHERE id = ? AND partner_id = ?')
+          .get(categoryId, partnerId);
+        if (!ownedCat) {
+          const err = new Error(`Category "${categoryId}" not found for partner "${partnerId}"`);
+          err.code = 'CATEGORY_NOT_FOUND';
+          err.statusCode = 404;
+          throw err;
+        }
+      }
+
+      const shortCode = explicitShortCode
+        ? explicitShortCode.toUpperCase()
+        : this._nextShortCode(db, partnerId, itemType);
+
+      db.prepare(
         `INSERT INTO catalog_items (
           id, partner_id, item_type, name, description,
           price_cents, duration_minutes, category, active, version_hash,
-          track_stock, stock_quantity
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-      )
-      .run(
+          track_stock, stock_quantity, short_code, sku, brand,
+          category_id, photo_url, promo_price_cents, manual_sold_out
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      ).run(
         id,
         partnerId,
         itemType,
@@ -129,10 +260,28 @@ class CatalogRepository {
         active,
         versionHash,
         trackStock,
-        stockQuantity
+        stockQuantity,
+        shortCode,
+        sku,
+        brand,
+        categoryId,
+        photoUrl,
+        promoPriceCents,
+        manualSoldOut
       );
 
-    return this.findById(id);
+      return hydrateItem(
+        db
+          .prepare(
+            `SELECT ci.*, sc.name AS category_name
+             FROM catalog_items ci
+             LEFT JOIN storefront_categories sc
+               ON sc.id = ci.category_id AND sc.partner_id = ci.partner_id
+             WHERE ci.id = ?`
+          )
+          .get(id)
+      );
+    });
   }
 
   /**
@@ -147,19 +296,47 @@ class CatalogRepository {
       typeof options === 'object' && options !== null
         ? options.includeInactive !== false
         : true;
-    const clauses = ['id = ?'];
+    const clauses = ['ci.id = ?'];
     const params = [id];
     if (!includeInactive) {
-      clauses.push('active = 1');
+      clauses.push('ci.active = 1');
     }
     if (partnerId) {
-      clauses.push('partner_id = ?');
+      clauses.push('ci.partner_id = ?');
       params.push(partnerId);
     }
     const row = this._db()
-      .prepare(`SELECT * FROM catalog_items WHERE ${clauses.join(' AND ')}`)
+      .prepare(
+        `SELECT ci.*, sc.name AS category_name
+         FROM catalog_items ci
+         LEFT JOIN storefront_categories sc
+           ON sc.id = ci.category_id AND sc.partner_id = ci.partner_id
+         WHERE ${clauses.join(' AND ')}`
+      )
       .get(...params);
-    return DatabaseManager.toPlain(row);
+    return hydrateItem(row);
+  }
+
+  /**
+   * Finds a catalog item by short_code scoped by partnerId (uses idx_catalog_partner_short_code).
+   * @param {string} partnerId
+   * @param {string} shortCode
+   */
+  findByShortCode(partnerId, shortCode) {
+    if (!partnerId || !shortCode) return null;
+    const normalized = String(shortCode).trim().replace(/^#/, '').toUpperCase();
+    if (!normalized) return null;
+    const row = this._db()
+      .prepare(
+        `SELECT ci.*, sc.name AS category_name
+         FROM catalog_items ci
+         LEFT JOIN storefront_categories sc
+           ON sc.id = ci.category_id AND sc.partner_id = ci.partner_id
+         WHERE ci.partner_id = ? AND ci.short_code = ?
+         LIMIT 1`
+      )
+      .get(partnerId, normalized);
+    return hydrateItem(row);
   }
 
   /**
@@ -175,29 +352,38 @@ class CatalogRepository {
   /**
    * Lists catalog items for a partner. Defaults to active items only.
    * @param {string} partnerId
-   * @param {{ includeInactive?: boolean, itemType?: string, category?: string }} [options]
+   * @param {{ includeInactive?: boolean, itemType?: string, category?: string, categoryId?: string }} [options]
    */
   listByPartner(partnerId, options = {}) {
-    const clauses = ['partner_id = ?'];
+    const clauses = ['ci.partner_id = ?'];
     const params = [partnerId];
 
     if (!options.includeInactive) {
-      clauses.push('active = 1');
+      clauses.push('ci.active = 1');
     }
     if (options.itemType) {
-      clauses.push('item_type = ?');
+      clauses.push('ci.item_type = ?');
       params.push(String(options.itemType).toUpperCase());
     }
     if (options.category) {
-      clauses.push('category = ?');
+      clauses.push('ci.category = ?');
       params.push(String(options.category));
     }
+    if (options.categoryId || options.category_id) {
+      clauses.push('ci.category_id = ?');
+      params.push(String(options.categoryId ?? options.category_id));
+    }
 
-    const sql = `SELECT * FROM catalog_items WHERE ${clauses.join(' AND ')} ORDER BY name ASC, id ASC`;
+    const sql = `SELECT ci.*, sc.name AS category_name
+                 FROM catalog_items ci
+                 LEFT JOIN storefront_categories sc
+                   ON sc.id = ci.category_id AND sc.partner_id = ci.partner_id
+                 WHERE ${clauses.join(' AND ')}
+                 ORDER BY ci.name ASC, ci.id ASC`;
     return this._db()
       .prepare(sql)
       .all(...params)
-      .map(DatabaseManager.toPlain);
+      .map(hydrateItem);
   }
 
   /**
@@ -236,6 +422,14 @@ class CatalogRepository {
       const active =
         patch.active !== undefined ? Number(Boolean(patch.active)) : existing.active;
 
+      const hasPromoPatch =
+        patch.promoPriceCents !== undefined || patch.promo_price_cents !== undefined;
+      const promoPriceCents = hasPromoPatch
+        ? normalizePromoPriceCents(patch.promoPriceCents ?? patch.promo_price_cents)
+        : existing.promo_price_cents !== null && existing.promo_price_cents !== undefined
+          ? Number(existing.promo_price_cents)
+          : null;
+
       if (!VALID_ITEM_TYPES.has(itemType)) {
         throw new Error(`Invalid item_type: ${itemType}`);
       }
@@ -258,6 +452,7 @@ class CatalogRepository {
         description,
         priceCents,
         durationMinutes,
+        promoPriceCents,
       });
 
       const trackStock =
@@ -275,16 +470,54 @@ class CatalogRepository {
             ? 0
             : null;
 
+      const sku =
+        patch.sku !== undefined ? normalizeOptionalString(patch.sku) : existing.sku;
+      const brand =
+        patch.brand !== undefined ? normalizeOptionalString(patch.brand) : existing.brand;
+      const categoryId =
+        patch.categoryId !== undefined || patch.category_id !== undefined
+          ? normalizeOptionalString(patch.categoryId ?? patch.category_id)
+          : existing.category_id;
+      if (categoryId && categoryId !== existing.category_id) {
+        const ownedCat = db
+          .prepare('SELECT id FROM storefront_categories WHERE id = ? AND partner_id = ?')
+          .get(categoryId, existing.partner_id);
+        if (!ownedCat) {
+          const err = new Error(
+            `Category "${categoryId}" not found for partner "${existing.partner_id}"`
+          );
+          err.code = 'CATEGORY_NOT_FOUND';
+          err.statusCode = 404;
+          throw err;
+        }
+      }
+      const photoUrl =
+        patch.photoUrl !== undefined || patch.photo_url !== undefined
+          ? normalizeOptionalString(patch.photoUrl ?? patch.photo_url)
+          : existing.photo_url;
+      const manualSoldOut =
+        patch.manualSoldOut !== undefined || patch.manual_sold_out !== undefined
+          ? Number(Boolean(patch.manualSoldOut ?? patch.manual_sold_out))
+          : Number(existing.manual_sold_out ?? 0);
+      const shortCode =
+        patch.shortCode !== undefined || patch.short_code !== undefined
+          ? (normalizeOptionalString(patch.shortCode ?? patch.short_code) || existing.short_code)
+          : existing.short_code;
+
       const updateSql = partnerId
         ? `UPDATE catalog_items
            SET item_type = ?, name = ?, description = ?, price_cents = ?,
                duration_minutes = ?, category = ?, active = ?, version_hash = ?,
-               track_stock = ?, stock_quantity = ?, updated_at = CURRENT_TIMESTAMP
+               track_stock = ?, stock_quantity = ?, short_code = ?, sku = ?,
+               brand = ?, category_id = ?, photo_url = ?, promo_price_cents = ?,
+               manual_sold_out = ?, updated_at = CURRENT_TIMESTAMP
            WHERE id = ? AND partner_id = ?`
         : `UPDATE catalog_items
            SET item_type = ?, name = ?, description = ?, price_cents = ?,
                duration_minutes = ?, category = ?, active = ?, version_hash = ?,
-               track_stock = ?, stock_quantity = ?, updated_at = CURRENT_TIMESTAMP
+               track_stock = ?, stock_quantity = ?, short_code = ?, sku = ?,
+               brand = ?, category_id = ?, photo_url = ?, promo_price_cents = ?,
+               manual_sold_out = ?, updated_at = CURRENT_TIMESTAMP
            WHERE id = ?`;
       const updateParams = [
         itemType,
@@ -297,20 +530,64 @@ class CatalogRepository {
         versionHash,
         trackStock,
         stockQuantity,
+        shortCode ? String(shortCode).toUpperCase() : null,
+        sku,
+        brand,
+        categoryId,
+        photoUrl,
+        promoPriceCents,
+        manualSoldOut,
         id,
       ];
       if (partnerId) updateParams.push(partnerId);
 
       db.prepare(updateSql).run(...updateParams);
 
-      return DatabaseManager.toPlain(
+      return hydrateItem(
         partnerId
           ? db
-              .prepare('SELECT * FROM catalog_items WHERE id = ? AND partner_id = ?')
+              .prepare(
+                `SELECT ci.*, sc.name AS category_name
+                 FROM catalog_items ci
+                 LEFT JOIN storefront_categories sc
+                   ON sc.id = ci.category_id AND sc.partner_id = ci.partner_id
+                 WHERE ci.id = ? AND ci.partner_id = ?`
+              )
               .get(id, partnerId)
-          : db.prepare('SELECT * FROM catalog_items WHERE id = ?').get(id)
+          : db
+              .prepare(
+                `SELECT ci.*, sc.name AS category_name
+                 FROM catalog_items ci
+                 LEFT JOIN storefront_categories sc
+                   ON sc.id = ci.category_id AND sc.partner_id = ci.partner_id
+                 WHERE ci.id = ?`
+              )
+              .get(id)
       );
     });
+  }
+
+  /**
+   * Toggles `manual_sold_out` for a catalog item without altering numeric stock.
+   * @param {string} id
+   * @param {string} partnerId
+   * @param {boolean} soldOut
+   */
+  setManualSoldOut(id, partnerId, soldOut) {
+    if (!id || !partnerId) {
+      throw new Error('CatalogRepository.setManualSoldOut requires id and partnerId');
+    }
+    const flag = Number(Boolean(soldOut));
+    const info = this._db()
+      .prepare(
+        `UPDATE catalog_items
+         SET manual_sold_out = ?, updated_at = CURRENT_TIMESTAMP
+         WHERE id = ? AND partner_id = ?`
+      )
+      .run(flag, id, partnerId);
+
+    if (info.changes === 0) return null;
+    return this.findById(id, { partnerId });
   }
 
   /**
@@ -333,9 +610,10 @@ class CatalogRepository {
   }
 
   /**
-   * Atomically decrements stock_quantity for a stock-tracked active catalog item.
+   * Atomically decrements stock_quantity for a stock-tracked active catalog item
+   * that is not manually marked sold out (`manual_sold_out = 0`).
    * Must be called inside a BEGIN IMMEDIATE transaction (or runs in its own).
-   * Returns `{ ok: boolean, remaining: number | null, available: number | null }`.
+   * Returns `{ ok: boolean, remaining: number | null, available: number | null, manualSoldOut?: boolean }`.
    * @param {string} id
    * @param {string} partnerId
    * @param {number} qty
@@ -351,13 +629,16 @@ class CatalogRepository {
           `UPDATE catalog_items
            SET stock_quantity = stock_quantity - ?, updated_at = CURRENT_TIMESTAMP
            WHERE id = ? AND partner_id = ? AND active = 1
+             AND manual_sold_out = 0
              AND track_stock = 1 AND stock_quantity >= ?`
         )
         .run(amount, id, partnerId, amount);
 
       const current = DatabaseManager.toPlain(
         db
-          .prepare('SELECT stock_quantity, track_stock, active FROM catalog_items WHERE id = ? AND partner_id = ?')
+          .prepare(
+            'SELECT stock_quantity, track_stock, active, manual_sold_out FROM catalog_items WHERE id = ? AND partner_id = ?'
+          )
           .get(id, partnerId)
       );
 
@@ -366,12 +647,14 @@ class CatalogRepository {
           ok: true,
           remaining: current ? Number(current.stock_quantity) : null,
           available: current ? Number(current.stock_quantity) : null,
+          manualSoldOut: false,
         };
       }
       return {
         ok: false,
         remaining: current && current.stock_quantity !== null ? Number(current.stock_quantity) : null,
         available: current && current.stock_quantity !== null ? Number(current.stock_quantity) : 0,
+        manualSoldOut: Boolean(current && Number(current.manual_sold_out) === 1),
       };
     });
   }
@@ -386,4 +669,4 @@ class CatalogRepository {
   }
 }
 
-module.exports = { CatalogRepository, computeVersionHash };
+module.exports = { CatalogRepository, computeVersionHash, hydrateItem };

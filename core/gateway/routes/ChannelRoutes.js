@@ -9,11 +9,35 @@ const { parseSessionKey } = require('../../messaging/SessionManager');
  *   authMiddleware: import('../middlewares/AuthMiddleware').AuthMiddleware
  * }} deps
  */
+function toPublicSessionDto(entry) {
+  if (!entry || typeof entry !== 'object') return entry;
+  const copy = { ...entry };
+  delete copy.sessionDir;
+  delete copy.authDir;
+  delete copy.jid;
+  return copy;
+}
+
 function createChannelRoutes(deps) {
   const { sessionManager, authMiddleware } = deps;
 
   function authorizeSessionKey(auth, rawSessionKey, sendError) {
-    const parsed = parseSessionKey(decodeURIComponent(rawSessionKey));
+    let decoded;
+    try {
+      decoded = decodeURIComponent(String(rawSessionKey || ''));
+    } catch {
+      sendError(400, 'BAD_REQUEST', 'sessionKey inválido.');
+      return null;
+    }
+
+    let parsed;
+    try {
+      parsed = parseSessionKey(decoded);
+    } catch {
+      sendError(400, 'BAD_REQUEST', 'sessionKey inválido.');
+      return null;
+    }
+
     if (!authMiddleware.canAccessPartner(auth, parsed.partnerId)) {
       sendError(403, 'FORBIDDEN', 'Acesso negado a esta sessão.');
       return null;
@@ -30,7 +54,7 @@ function createChannelRoutes(deps) {
         if (auth.type === 'bearer') {
           sessions = sessions.filter((s) => s.partnerId === auth.partnerId);
         }
-        return sendOk(sessions);
+        return sendOk(sessions.map(toPublicSessionDto));
       },
     },
     {
@@ -58,7 +82,7 @@ function createChannelRoutes(deps) {
 
         return sendOk(
           {
-            ...entry,
+            ...toPublicSessionDto(entry),
             status: diag?.status || status,
             qrCodeBase64: qr?.qrBase64 || null,
             rawText: qr?.rawText || null,

@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>Vitrine Digital — Catálogo</title>
+  <!-- STOREFRONT_HEAD_INJECT -->
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800;900&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/storefront/css/store.css">
+</head>
+<body>
+  <header class="store-header">
+    <a class="store-brand" id="storeBrand" href="#catalogo">
+      <span class="store-brand-name" id="headerBrandName">Vitrine Digital</span>
+    </a>
+
+    <nav class="store-links">
+      <button type="button" class="store-nav active" id="navCatalogo">Catálogo</button>
+      <button type="button" class="store-nav store-nav-contact" id="navContato">Fale Conosco</button>
+    </nav>
+
+    <div class="store-actions">
+      <span class="store-status-pill" id="storeStatusPill" hidden></span>
+      <button type="button" class="cart-button" id="openCartBtn" aria-label="Abrir carrinho">
+        <span>🛒 Carrinho</span>
+        <span class="cart-badge" id="cartCount">0</span>
+      </button>
+    </div>
+  </header>
+
+  <div id="storeHero"></div>
+
+  <main class="store-main" id="catalogo">
+    <div id="afterHoursBanner" class="after-hours-banner" role="status" hidden></div>
+
+    <div id="typeFilterBar" class="type-filter-bar" hidden></div>
+
+    <div id="categoryChips" class="category-chips"></div>
+
+    <section class="filters-bar" aria-label="Filtros do catálogo">
+      <div class="field field-search">
+        <label for="searchInput">Buscar item</label>
+        <input id="searchInput" type="search" placeholder="Nome, marca, código (#P01) ou descrição...">
+      </div>
+      <div class="field">
+        <label for="minPriceInput">Preço mínimo (R$)</label>
+        <input id="minPriceInput" type="number" min="0" step="0.01" placeholder="0,00">
+      </div>
+      <div class="field">
+        <label for="maxPriceInput">Preço máximo (R$)</label>
+        <input id="maxPriceInput" type="number" min="0" step="0.01" placeholder="Sem limite">
+      </div>
+      <button type="button" class="btn btn-clear" id="clearFiltersBtn">Limpar</button>
+    </section>
+
+    <div class="section-title">
+      <h2 id="catalogHeading">Catálogo de Produtos</h2>
+      <span class="badge" id="catalogCounter">0 itens</span>
+    </div>
+
+    <section id="productGrid" class="product-grid"></section>
+  </main>
+
+  <footer class="store-footer">
+    <strong id="footerBrand">Vitrine Digital</strong>
+    <div id="footerText">Catálogo Digital com atendimento direto via WhatsApp.</div>
+  </footer>
+
+  <div id="cartDrawerHost"></div>
+  <div id="modalHost"></div>
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+
+  <script src="/storefront/js/store.js"></script>
+</body>
+</html>
