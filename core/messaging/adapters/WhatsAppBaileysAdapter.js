@@ -244,12 +244,30 @@ class WhatsAppBaileysAdapter extends ChannelAdapter {
         DisconnectReason,
         Browsers,
         downloadMediaMessage,
+        fetchLatestWaWebVersion,
       } = baileys;
+
+      let waVersion = [2, 3000, 1056658690];
+      const envVersion = String(process.env.WA_WEB_VERSION || '')
+        .split('.')
+        .map((n) => Number.parseInt(n, 10))
+        .filter((n) => Number.isInteger(n) && n > 0);
+      if (envVersion.length === 3) {
+        waVersion = envVersion;
+      } else if (process.env.NODE_ENV !== 'test' && typeof fetchLatestWaWebVersion === 'function') {
+        try {
+          const res = await fetchLatestWaWebVersion({ timeout: 8000 });
+          if (res?.isLatest && Array.isArray(res?.version) && res.version.length === 3) {
+            waVersion = res.version;
+          }
+        } catch (_) {}
+      }
 
       const { state, saveCreds } = await useMultiFileAuthState(authDir);
 
       const sock = makeWASocket({
         auth: state,
+        version: waVersion,
         printQRInTerminal: false,
         syncFullHistory: false,
         shouldSyncHistoryMessage: () => false,
