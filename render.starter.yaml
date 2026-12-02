@@ -3,7 +3,7 @@ services:
   - type: web
     name: autonmax-vnext-prod
     runtime: node
-    region: oregon
+    region: virginia
     plan: starter
     buildCommand: npm ci --omit=dev && npm run build:web
     startCommand: node bin/start.js

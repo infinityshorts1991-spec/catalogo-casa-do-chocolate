@@ -4,7 +4,7 @@ services:
   - type: web
     name: autonmax-vnext-free
     runtime: node
-    region: oregon
+    region: virginia
     plan: free
     buildCommand: npm ci --omit=dev && npm run build:web
     startCommand: node bin/start.js
