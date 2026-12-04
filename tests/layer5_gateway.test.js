@@ -22,6 +22,7 @@ const { BookingService } = require('../core/domain/BookingService');
 const { OrderService } = require('../core/domain/OrderService');
 const { CustomerService } = require('../core/domain/CustomerService');
 const { PdfService } = require('../core/domain/PdfService');
+const { StoreHoursService } = require('../core/domain/StoreHoursService');
 
 const { PromptPin } = require('../core/ai/PromptPin');
 const { LlmRouter } = require('../core/ai/LlmRouter');
@@ -63,12 +64,17 @@ async function createE2EFixture(options = {}) {
   const queueRepository = new QueueRepository(dbManager);
 
   const catalogService = new CatalogService({ dbManager });
+  const storeHoursService = new StoreHoursService({ nowFn: options.nowFn });
   const bookingService = new BookingService({
     dbManager,
     appointmentRepository,
     partnerRepository,
   });
-  const orderService = new OrderService({ dbManager, orderRepository });
+  const orderService = new OrderService({
+    dbManager,
+    orderRepository,
+    storeHoursService,
+  });
   const customerService = new CustomerService({ dbManager, customerRepository });
   const pdfService = new PdfService();
   const promptPin = new PromptPin();
@@ -100,6 +106,8 @@ async function createE2EFixture(options = {}) {
     conversationRepository,
     appointmentRepository,
     orderRepository,
+    storeHoursService,
+    nowFn: options.nowFn,
   });
 
   const sentSockets = [];
@@ -216,6 +224,8 @@ async function createE2EFixture(options = {}) {
     lifecycle,
     dbManager,
     partnerRepository,
+    conversationRepository,
+    pauseController,
     sessionManager,
     outboxWorker,
     baileysAdapter,
@@ -1359,6 +1369,879 @@ describe('Layer 5 — Gateway REST, Eventos/Webhooks & Boot E2E', () => {
       assert.equal(dbBeforePut.personality_prompt, DEFAULT_AGNOSTIC_SALES_PROMPT);
     } finally {
       await fx.cleanup();
+    }
+  });
+
+  test('8. Handoff Humano + Auto-Pause Pós-Venda E2E: DELIVERY, PICKUP, fora do horário, softPause=false, falhas e book_service', async () => {
+    async function setupPartnerAndProduct(fx, { id, email, displayName, softPause = true, afterHours = false }) {
+      const regRes = await fetch(`${fx.baseUrl}/api/v1/auth/register`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          id,
+          email,
+          password: 'Password@123',
+          displayName,
+        }),
+      });
+      assert.equal(regRes.status, 201);
+      const { token } = (await regRes.json()).data;
+
+      if (!softPause) {
+        await fetch(`${fx.baseUrl}/api/v1/partners/${id}/features`, {
+          method: 'PUT',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({ softPause: false }),
+        });
+      }
+
+      if (afterHours) {
+        await fetch(`${fx.baseUrl}/api/v1/partners/${id}/storefront/config`, {
+          method: 'PUT',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({ manualClosedOverride: true, slug: `${id}-loja` }),
+        });
+      }
+
+      await fetch(`${fx.baseUrl}/api/v1/partners/${id}/catalog`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          id: `prd-${id}`,
+          name: 'Kit Artesanal',
+          type: 'PRODUCT',
+          priceCents: 5000,
+        }),
+      });
+      await fetch(`${fx.baseUrl}/api/v1/partners/${id}/catalog`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          id: `svc-${id}`,
+          name: 'Consultoria Rápida',
+          type: 'SERVICE',
+          priceCents: 8000,
+          durationMinutes: 30,
+        }),
+      });
+
+      await fetch(`${fx.baseUrl}/api/v1/channels/sessions`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ partnerId: id, lineId: 'default' }),
+      });
+
+      return { token };
+    }
+
+    const emitInbound = async (fx, { msgId, jid, pushName, text }) => {
+      fx.mockSock.ev.emit('messages.upsert', {
+        type: 'notify',
+        messages: [
+          {
+            key: { id: msgId, fromMe: false, remoteJid: jid },
+            pushName,
+            message: { conversation: text },
+          },
+        ],
+      });
+      await new Promise((r) => setTimeout(r, 90));
+      return fx.outboxWorker.processOnce();
+    };
+
+    // Cenário 1: DELIVERY em horário comercial -> comprovante + handoff + auto-pause + silêncio na 2ª msg + retomada
+    let llmCalls1 = 0;
+    let step1 = 0;
+    const fx1 = await createE2EFixture({
+      nowFn: () => new Date('2026-12-03T14:00:00-03:00'),
+      llmRouter: {
+        circuitBreaker: {},
+        async generate() {
+          llmCalls1 += 1;
+          step1 += 1;
+          if (step1 === 1) {
+            return {
+              ok: true,
+              status: 'SUCCESS',
+              providerUsed: 'mock',
+              model: 'm1',
+              text: '',
+              toolCalls: [
+                {
+                  id: 'tc_del_1',
+                  name: 'create_order',
+                  arguments: {
+                    items: [{ item_id: 'prd-prt-del', qty: 1 }],
+                    client_name: 'Ana Delivery',
+                    delivery_type: 'DELIVERY',
+                    address: 'Rua das Palmeiras, 200 - Centro',
+                    payment_method: 'PIX',
+                    confirmed: true,
+                  },
+                },
+              ],
+            };
+          }
+          if (step1 === 2) {
+            return {
+              ok: true,
+              status: 'SUCCESS',
+              providerUsed: 'mock',
+              model: 'm1',
+              text: 'Pedido confirmado!',
+              toolCalls: [],
+            };
+          }
+          return {
+            ok: true,
+            status: 'SUCCESS',
+            providerUsed: 'mock',
+            model: 'm1',
+            text: 'Olá novamente! IA retomada.',
+            toolCalls: [],
+          };
+        },
+      },
+    });
+    try {
+      const { token } = await setupPartnerAndProduct(fx1, {
+        id: 'prt-del',
+        email: 'del@autonmax.dev',
+        displayName: 'Loja Delivery',
+      });
+      fx1.baileysAdapter.partnerIdResolver = () => 'prt-del';
+
+      const jid = '5511911110001@s.whatsapp.net';
+      const deliv1 = await emitInbound(fx1, {
+        msgId: 'wa-del-1',
+        jid,
+        pushName: 'Ana Delivery',
+        text: 'Pode fechar entrega na Rua das Palmeiras, 200 no Pix!',
+      });
+      assert.equal(deliv1.sent, 1);
+      assert.equal(fx1.sentSockets.length, 1);
+      const sentText1 = fx1.sentSockets[0].content.text;
+      assert.match(sentText1, /\[COMPROVANTE OFICIAL DE PEDIDO\]/);
+      assert.match(sentText1, /Atendimento encaminhado para nossa equipe humana/);
+      assert.match(sentText1, /combinar a entrega/);
+      assert.match(sentText1, /assistente autom[aá]tico ficar[aá] pausado/);
+
+      const convAfterOrder = fx1.conversationRepository.findByExternalChat(
+        'prt-del',
+        'whatsapp',
+        jid
+      );
+      assert.equal(convAfterOrder.is_paused, 1);
+      assert.equal(convAfterOrder.human_requested, 1);
+
+      const callsBeforeSecondMsg = llmCalls1;
+      const deliv2 = await emitInbound(fx1, {
+        msgId: 'wa-del-2',
+        jid,
+        pushName: 'Ana Delivery',
+        text: 'Pode entregar depois das 15h por favor',
+      });
+      assert.equal(deliv2.sent, 0);
+      assert.equal(llmCalls1, callsBeforeSecondMsg, 'AgentEngine não pode ser acionado durante Soft-Pause pós-venda');
+
+      const convDuringPause = fx1.conversationRepository.findById(convAfterOrder.id, {
+        partnerId: 'prt-del',
+      });
+      assert.equal(convDuringPause.paused_context.length, 1);
+      assert.equal(convDuringPause.paused_context[0].text, 'Pode entregar depois das 15h por favor');
+
+      // Operador retoma a IA via REST -> 3ª mensagem volta a acionar o AgentEngine
+      const resumeRes = await fetch(
+        `${fx1.baseUrl}/api/v1/partners/prt-del/conversations/${convAfterOrder.id}/pause`,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({ paused: false }),
+        }
+      );
+      assert.equal(resumeRes.status, 200);
+      assert.equal((await resumeRes.json()).data.is_paused, 0);
+
+      const deliv3 = await emitInbound(fx1, {
+        msgId: 'wa-del-3',
+        jid,
+        pushName: 'Ana Delivery',
+        text: 'Tudo certo por aí?',
+      });
+      assert.equal(deliv3.sent, 1);
+      assert.ok(llmCalls1 > callsBeforeSecondMsg);
+    } finally {
+      await fx1.cleanup();
+    }
+
+    // Cenário 2: PICKUP em horário comercial -> "combinar a retirada" + auto-pause
+    let step2 = 0;
+    const fx2 = await createE2EFixture({
+      nowFn: () => new Date('2026-12-03T14:00:00-03:00'),
+      llmRouter: {
+        circuitBreaker: {},
+        async generate() {
+          step2 += 1;
+          if (step2 === 1) {
+            return {
+              ok: true,
+              status: 'SUCCESS',
+              providerUsed: 'mock',
+              model: 'm1',
+              text: '',
+              toolCalls: [
+                {
+                  id: 'tc_pick_1',
+                  name: 'create_order',
+                  arguments: {
+                    items: [{ item_id: 'prd-prt-pick', qty: 1 }],
+                    client_name: 'Bruno Retirada',
+                    delivery_type: 'PICKUP',
+                    payment_method: 'PIX',
+                    confirmed: true,
+                  },
+                },
+              ],
+            };
+          }
+          return {
+            ok: true,
+            status: 'SUCCESS',
+            providerUsed: 'mock',
+            model: 'm1',
+            text: 'Pedido para retirada confirmado!',
+            toolCalls: [],
+          };
+        },
+      },
+    });
+    try {
+      await setupPartnerAndProduct(fx2, {
+        id: 'prt-pick',
+        email: 'pick@autonmax.dev',
+        displayName: 'Loja Retirada',
+      });
+      fx2.baileysAdapter.partnerIdResolver = () => 'prt-pick';
+
+      const jid = '5511911110002@s.whatsapp.net';
+      const deliv = await emitInbound(fx2, {
+        msgId: 'wa-pick-1',
+        jid,
+        pushName: 'Bruno Retirada',
+        text: 'Vou retirar na loja e pagar no Pix, confirmado!',
+      });
+      assert.equal(deliv.sent, 1);
+      assert.match(fx2.sentSockets[0].content.text, /\[COMPROVANTE OFICIAL DE PEDIDO\]/);
+      assert.match(fx2.sentSockets[0].content.text, /combinar a retirada/);
+      const conv = fx2.conversationRepository.findByExternalChat('prt-pick', 'whatsapp', jid);
+      assert.equal(conv.is_paused, 1);
+      assert.equal(conv.human_requested, 1);
+    } finally {
+      await fx2.cleanup();
+    }
+
+    // Cenário 3: Fora do horário (after_hours_flag = true) -> menciona next_open_label + pausa normalmente
+    let step3 = 0;
+    const fx3 = await createE2EFixture({
+      nowFn: () => new Date('2026-12-03T14:00:00-03:00'),
+      llmRouter: {
+        circuitBreaker: {},
+        async generate() {
+          step3 += 1;
+          if (step3 === 1) {
+            return {
+              ok: true,
+              status: 'SUCCESS',
+              providerUsed: 'mock',
+              model: 'm1',
+              text: '',
+              toolCalls: [
+                {
+                  id: 'tc_ah_1',
+                  name: 'create_order',
+                  arguments: {
+                    items: [{ item_id: 'prd-prt-ah', qty: 1 }],
+                    client_name: 'Carla Noturna',
+                    delivery_type: 'DELIVERY',
+                    address: 'Av Brasil, 900 - Centro',
+                    payment_method: 'PIX',
+                    confirmed: true,
+                  },
+                },
+              ],
+            };
+          }
+          return {
+            ok: true,
+            status: 'SUCCESS',
+            providerUsed: 'mock',
+            model: 'm1',
+            text: 'Pedido registrado!',
+            toolCalls: [],
+          };
+        },
+      },
+    });
+    try {
+      await setupPartnerAndProduct(fx3, {
+        id: 'prt-ah',
+        email: 'ah@autonmax.dev',
+        displayName: 'Loja Feriado',
+        afterHours: true,
+      });
+      fx3.baileysAdapter.partnerIdResolver = () => 'prt-ah';
+
+      const jid = '5511911110003@s.whatsapp.net';
+      const deliv = await emitInbound(fx3, {
+        msgId: 'wa-ah-1',
+        jid,
+        pushName: 'Carla Noturna',
+        text: 'Quero entrega na Av Brasil, 900 no Pix, confirmado!',
+      });
+      assert.equal(deliv.sent, 1);
+      const txt = fx3.sentSockets[0].content.text;
+      assert.match(txt, /Aviso de Horário:/);
+      assert.match(txt, /assim que iniciarmos o expediente \(amanhã \(sexta-feira\) a partir das 08:00\)/);
+      assert.match(txt, /combinar a entrega/);
+      assert.match(txt, /Enquanto isso, o assistente autom[aá]tico ficar[aá] pausado/);
+
+      const conv = fx3.conversationRepository.findByExternalChat('prt-ah', 'whatsapp', jid);
+      assert.equal(conv.is_paused, 1);
+      assert.equal(conv.human_requested, 1);
+    } finally {
+      await fx3.cleanup();
+    }
+
+    // Cenário 4: softPause = false -> sem aviso de handoff, sem auto-pause, 2º turno continua ativo
+    let step4 = 0;
+    const fx4 = await createE2EFixture({
+      nowFn: () => new Date('2026-12-03T14:00:00-03:00'),
+      llmRouter: {
+        circuitBreaker: {},
+        async generate() {
+          step4 += 1;
+          if (step4 === 1) {
+            return {
+              ok: true,
+              status: 'SUCCESS',
+              providerUsed: 'mock',
+              model: 'm1',
+              text: '',
+              toolCalls: [
+                {
+                  id: 'tc_sp_off',
+                  name: 'create_order',
+                  arguments: {
+                    items: [{ item_id: 'prd-prt-spoff', qty: 1 }],
+                    client_name: 'Diego Flag',
+                    delivery_type: 'PICKUP',
+                    payment_method: 'PIX',
+                    confirmed: true,
+                  },
+                },
+              ],
+            };
+          }
+          if (step4 === 2) {
+            return {
+              ok: true,
+              status: 'SUCCESS',
+              providerUsed: 'mock',
+              model: 'm1',
+              text: 'Pedido fechado!',
+              toolCalls: [],
+            };
+          }
+          return {
+            ok: true,
+            status: 'SUCCESS',
+            providerUsed: 'mock',
+            model: 'm1',
+            text: 'Posso ajudar com mais alguma coisa!',
+            toolCalls: [],
+          };
+        },
+      },
+    });
+    try {
+      await setupPartnerAndProduct(fx4, {
+        id: 'prt-spoff',
+        email: 'spoff@autonmax.dev',
+        displayName: 'Loja Sem SoftPause',
+        softPause: false,
+      });
+      fx4.baileysAdapter.partnerIdResolver = () => 'prt-spoff';
+
+      const jid = '5511911110004@s.whatsapp.net';
+      const deliv1 = await emitInbound(fx4, {
+        msgId: 'wa-spoff-1',
+        jid,
+        pushName: 'Diego Flag',
+        text: 'Fechar 1 kit retirada no Pix',
+      });
+      assert.equal(deliv1.sent, 1);
+      assert.match(fx4.sentSockets[0].content.text, /\[COMPROVANTE OFICIAL DE PEDIDO\]/);
+      assert.equal(
+        fx4.sentSockets[0].content.text.includes('Atendimento encaminhado para nossa equipe humana'),
+        false
+      );
+      const conv = fx4.conversationRepository.findByExternalChat('prt-spoff', 'whatsapp', jid);
+      assert.equal(conv.is_paused, 0);
+      assert.equal(conv.human_requested, 0);
+
+      const deliv2 = await emitInbound(fx4, {
+        msgId: 'wa-spoff-2',
+        jid,
+        pushName: 'Diego Flag',
+        text: 'Quero tirar uma dúvida',
+      });
+      assert.equal(deliv2.sent, 1);
+      assert.match(fx4.sentSockets[1].content.text, /Posso ajudar com mais alguma coisa/);
+    } finally {
+      await fx4.cleanup();
+    }
+
+    // Cenário 5 & 6: MISSING_CHECKOUT_FIELDS, PRICE_HALLUCINATION e book_service não pausam a conversa
+    let mode5 = 'missing';
+    let step5 = 0;
+    const fx5 = await createE2EFixture({
+      nowFn: () => new Date('2026-12-03T14:00:00-03:00'),
+      llmRouter: {
+        circuitBreaker: {},
+        async generate() {
+          step5 += 1;
+          if (mode5 === 'missing') {
+            if (step5 === 1) {
+              return {
+                ok: true,
+                status: 'SUCCESS',
+                providerUsed: 'mock',
+                model: 'm1',
+                text: '',
+                toolCalls: [
+                  {
+                    id: 'tc_miss_e2e',
+                    name: 'create_order',
+                    arguments: {
+                      items: [{ item_id: 'prd-prt-nopause', qty: 1 }],
+                      client_name: 'Eva',
+                      confirmed: true,
+                    },
+                  },
+                ],
+              };
+            }
+            return {
+              ok: true,
+              status: 'SUCCESS',
+              providerUsed: 'mock',
+              model: 'm1',
+              text: 'Prefere entrega ou retirada e qual forma de pagamento?',
+              toolCalls: [],
+            };
+          }
+          if (mode5 === 'hallucination') {
+            if (step5 === 1) {
+              return {
+                ok: true,
+                status: 'SUCCESS',
+                providerUsed: 'mock',
+                model: 'm1',
+                text: '',
+                toolCalls: [
+                  {
+                    id: 'tc_hall_e2e',
+                    name: 'create_order',
+                    arguments: {
+                      items: [{ item_id: 'prd-prt-nopause', qty: 1 }],
+                      client_name: 'Eva',
+                      delivery_type: 'PICKUP',
+                      payment_method: 'PIX',
+                      confirmed: true,
+                    },
+                  },
+                ],
+              };
+            }
+            return {
+              ok: true,
+              status: 'SUCCESS',
+              providerUsed: 'mock',
+              model: 'm1',
+              text: 'Pedido fechado por R$ 1,00!',
+              toolCalls: [],
+            };
+          }
+          // mode5 === 'booking'
+          if (step5 === 1) {
+            return {
+              ok: true,
+              status: 'SUCCESS',
+              providerUsed: 'mock',
+              model: 'm1',
+              text: '',
+              toolCalls: [
+                {
+                  id: 'tc_book_e2e',
+                  name: 'book_service',
+                  arguments: {
+                    item_id: 'svc-prt-nopause',
+                    date_str: '2026-12-18',
+                    time_slot: '10:00',
+                    client_name: 'Eva',
+                    confirmed: true,
+                  },
+                },
+              ],
+            };
+          }
+          return {
+            ok: true,
+            status: 'SUCCESS',
+            providerUsed: 'mock',
+            model: 'm1',
+            text: 'Consultoria agendada!',
+            toolCalls: [],
+          };
+        },
+      },
+    });
+    try {
+      await setupPartnerAndProduct(fx5, {
+        id: 'prt-nopause',
+        email: 'nopause@autonmax.dev',
+        displayName: 'Loja Sem Pausa Indevida',
+      });
+      fx5.baileysAdapter.partnerIdResolver = () => 'prt-nopause';
+
+      const jid = '5511911110005@s.whatsapp.net';
+
+      // 5a. MISSING_CHECKOUT_FIELDS
+      const dMiss = await emitInbound(fx5, {
+        msgId: 'wa-np-1',
+        jid,
+        pushName: 'Eva',
+        text: 'Quero 1 kit',
+      });
+      assert.equal(dMiss.sent, 1);
+      assert.equal(
+        fx5.conversationRepository.findByExternalChat('prt-nopause', 'whatsapp', jid).is_paused,
+        0
+      );
+
+      // 5b. AtomicOutputGuard block (PRICE_HALLUCINATION)
+      mode5 = 'hallucination';
+      step5 = 0;
+      const dHall = await emitInbound(fx5, {
+        msgId: 'wa-np-2',
+        jid,
+        pushName: 'Eva',
+        text: 'Retirada no pix',
+      });
+      assert.equal(dHall.sent, 1);
+      const convAfterHall = fx5.conversationRepository.findByExternalChat('prt-nopause', 'whatsapp', jid);
+      assert.equal(convAfterHall.is_paused, 0);
+      assert.equal(convAfterHall.human_requested, 0);
+
+      // 6. book_service
+      mode5 = 'booking';
+      step5 = 0;
+      const dBook = await emitInbound(fx5, {
+        msgId: 'wa-np-3',
+        jid,
+        pushName: 'Eva',
+        text: 'Quero agendar consultoria dia 18/12/2026 às 10:00',
+      });
+      assert.equal(dBook.sent, 1);
+      const bookMsg = fx5.sentSockets[fx5.sentSockets.length - 1].content.text;
+      assert.match(bookMsg, /\[COMPROVANTE OFICIAL DE AGENDAMENTO\]/);
+      assert.equal(bookMsg.includes('Atendimento encaminhado para nossa equipe humana'), false);
+      const convAfterBook = fx5.conversationRepository.findByExternalChat('prt-nopause', 'whatsapp', jid);
+      assert.equal(convAfterBook.is_paused, 0);
+      assert.equal(convAfterBook.human_requested, 0);
+    } finally {
+      await fx5.cleanup();
+    }
+  });
+
+  test('15. E2E Soft-Pause por solicitação do cliente ("atendimento humano"): atalho zero-LLM, fora do expediente, retomada sem falso positivo e softPause=false', async () => {
+    async function setupHumanPartner(fx, { id, email, displayName, afterHours = false, softPause = true }) {
+      const regRes = await fetch(`${fx.baseUrl}/api/v1/auth/register`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          id,
+          email,
+          password: 'Password@123',
+          displayName,
+        }),
+      });
+      assert.equal(regRes.status, 201);
+      const token = (await regRes.json()).data.token;
+
+      const cfgRes = await fetch(`${fx.baseUrl}/api/v1/partners/${id}/config`, {
+        method: 'PUT',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          workingHours: {
+            days: [1, 2, 3, 4, 5],
+            startTime: '08:00',
+            endTime: '18:00',
+          },
+        }),
+      });
+      assert.equal(cfgRes.status, 200);
+
+      if (softPause === false) {
+        const featRes = await fetch(`${fx.baseUrl}/api/v1/partners/${id}/features`, {
+          method: 'PUT',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({ softPause: false }),
+        });
+        assert.equal(featRes.status, 200);
+      }
+
+      if (afterHours) {
+        const sfRes = await fetch(`${fx.baseUrl}/api/v1/partners/${id}/storefront/config`, {
+          method: 'PUT',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({ manualClosedOverride: true, slug: `${id}-loja` }),
+        });
+        assert.equal(sfRes.status, 200);
+      }
+
+      const sessRes = await fetch(`${fx.baseUrl}/api/v1/channels/sessions`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ partnerId: id, lineId: 'default' }),
+      });
+      assert.equal(sessRes.status, 201);
+
+      return { token };
+    }
+
+    const emitInbound = async (fx, { msgId, jid, pushName, text }) => {
+      fx.mockSock.ev.emit('messages.upsert', {
+        type: 'notify',
+        messages: [
+          {
+            key: { id: msgId, fromMe: false, remoteJid: jid },
+            pushName,
+            message: { conversation: text },
+          },
+        ],
+      });
+      await new Promise((r) => setTimeout(r, 90));
+      return fx.outboxWorker.processOnce();
+    };
+
+    // 1. Horário comercial: atalho determinístico zero-LLM + auto-pause + silêncio na 2ª msg + retomada sem falso positivo
+    let llmCalls1 = 0;
+    const fx1 = await createE2EFixture({
+      nowFn: () => new Date('2026-12-03T14:00:00-03:00'),
+      llmRouter: {
+        circuitBreaker: {},
+        async generate() {
+          llmCalls1 += 1;
+          return {
+            ok: true,
+            status: 'SUCCESS',
+            providerUsed: 'mock',
+            model: 'm1',
+            text: 'Aqui está nosso cardápio atualizado!',
+            toolCalls: [],
+          };
+        },
+      },
+    });
+    try {
+      const { token } = await setupHumanPartner(fx1, {
+        id: 'prt-hum1',
+        email: 'hum1@autonmax.dev',
+        displayName: 'Loja Atendimento Humano',
+      });
+      fx1.baileysAdapter.partnerIdResolver = () => 'prt-hum1';
+
+      const jid = '5511922220001@s.whatsapp.net';
+      const deliv1 = await emitInbound(fx1, {
+        msgId: 'wa-hum-1',
+        jid,
+        pushName: 'Lucas Humano',
+        text: 'quero atendimento humano, quanto custa o item?',
+      });
+      assert.equal(llmCalls1, 0);
+      assert.equal(deliv1.sent, 1);
+      assert.match(fx1.sentSockets[0].content.text, /Encaminhei seu atendimento para nossa equipe humana/);
+      assert.match(fx1.sentSockets[0].content.text, /assistente autom[aá]tico ficar[aá] pausado/i);
+
+      const conv1 = fx1.conversationRepository.findByExternalChat('prt-hum1', 'whatsapp', jid);
+      assert.equal(conv1.is_paused, 1);
+      assert.equal(conv1.human_requested, 1);
+
+      // 2ª msg durante pausa (contendo "atendimento humano") é silenciada e salva em paused_context_json
+      const deliv2 = await emitInbound(fx1, {
+        msgId: 'wa-hum-2',
+        jid,
+        pushName: 'Lucas Humano',
+        text: 'ainda aguardando atendimento humano aqui',
+      });
+      assert.equal(deliv2.sent, 0);
+      assert.equal(llmCalls1, 0);
+
+      const convPaused = fx1.conversationRepository.findById(conv1.id, { partnerId: 'prt-hum1' });
+      assert.equal(convPaused.paused_context.length, 1);
+      assert.equal(convPaused.paused_context[0].text, 'ainda aguardando atendimento humano aqui');
+
+      // Operador retoma a IA via REST -> paused_context_json tem "atendimento humano", mas msg atual não tem
+      const resumeRes = await fetch(
+        `${fx1.baseUrl}/api/v1/partners/prt-hum1/conversations/${conv1.id}/pause`,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({ paused: false }),
+        }
+      );
+      assert.equal(resumeRes.status, 200);
+      assert.equal((await resumeRes.json()).data.is_paused, 0);
+
+      const deliv3 = await emitInbound(fx1, {
+        msgId: 'wa-hum-3',
+        jid,
+        pushName: 'Lucas Humano',
+        text: 'voltei, quero ver o cardápio',
+      });
+      assert.equal(deliv3.sent, 1);
+      assert.equal(llmCalls1, 1);
+      assert.match(fx1.sentSockets[1].content.text, /Aqui está nosso cardápio atualizado!/);
+      const convAfterResume = fx1.conversationRepository.findByExternalChat('prt-hum1', 'whatsapp', jid);
+      assert.equal(convAfterResume.is_paused, 0);
+    } finally {
+      await fx1.cleanup();
+    }
+
+    // 2. Fora do expediente: resposta menciona nextOpenLabel e pausa normalmente
+    let llmCalls2 = 0;
+    const fx2 = await createE2EFixture({
+      nowFn: () => new Date('2026-12-03T14:00:00-03:00'),
+      llmRouter: {
+        circuitBreaker: {},
+        async generate() {
+          llmCalls2 += 1;
+          return {
+            ok: true,
+            status: 'SUCCESS',
+            providerUsed: 'mock',
+            model: 'm1',
+            text: 'Não deveria ser chamado',
+            toolCalls: [],
+          };
+        },
+      },
+    });
+    try {
+      await setupHumanPartner(fx2, {
+        id: 'prt-hum-ah',
+        email: 'humah@autonmax.dev',
+        displayName: 'Loja Fechada Humano',
+        afterHours: true,
+      });
+      fx2.baileysAdapter.partnerIdResolver = () => 'prt-hum-ah';
+
+      const jid = '5511922220002@s.whatsapp.net';
+      const delivAh = await emitInbound(fx2, {
+        msgId: 'wa-hum-ah-1',
+        jid,
+        pushName: 'Mariana Noturna',
+        text: 'atendimento humano',
+      });
+      assert.equal(llmCalls2, 0);
+      assert.equal(delivAh.sent, 1);
+      const replyAh = fx2.sentSockets[0].content.text;
+      assert.match(replyAh, /Nossa loja física está fechada no momento/);
+      assert.match(replyAh, /amanhã \(sexta-feira\) a partir das 08:00/);
+      const convAh = fx2.conversationRepository.findByExternalChat('prt-hum-ah', 'whatsapp', jid);
+      assert.equal(convAh.is_paused, 1);
+      assert.equal(convAh.human_requested, 1);
+    } finally {
+      await fx2.cleanup();
+    }
+
+    // 3. Com softPause: false -> não intercepta, chama LLM normalmente e mantém is_paused === 0
+    let llmCalls3 = 0;
+    const fx3 = await createE2EFixture({
+      nowFn: () => new Date('2026-12-03T14:00:00-03:00'),
+      llmRouter: {
+        circuitBreaker: {},
+        async generate() {
+          llmCalls3 += 1;
+          return {
+            ok: true,
+            status: 'SUCCESS',
+            providerUsed: 'mock',
+            model: 'm1',
+            text: 'Como posso ajudar você hoje?',
+            toolCalls: [],
+          };
+        },
+      },
+    });
+    try {
+      await setupHumanPartner(fx3, {
+        id: 'prt-hum-off',
+        email: 'humoff@autonmax.dev',
+        displayName: 'Loja SoftPause Off',
+        softPause: false,
+      });
+      fx3.baileysAdapter.partnerIdResolver = () => 'prt-hum-off';
+
+      const jid = '5511922220003@s.whatsapp.net';
+      const delivOff = await emitInbound(fx3, {
+        msgId: 'wa-hum-off-1',
+        jid,
+        pushName: 'Pedro Off',
+        text: 'atendimento humano',
+      });
+      assert.equal(llmCalls3, 1);
+      assert.equal(delivOff.sent, 1);
+      assert.match(fx3.sentSockets[0].content.text, /Como posso ajudar você hoje\?/);
+      const convOff = fx3.conversationRepository.findByExternalChat('prt-hum-off', 'whatsapp', jid);
+      assert.equal(convOff.is_paused, 0);
+      assert.equal(convOff.human_requested, 0);
+    } finally {
+      await fx3.cleanup();
     }
   });
 });

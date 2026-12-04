@@ -190,6 +190,7 @@ class SessionManager {
         channelAdapter: this.channelAdapter,
       });
     this.agentEngine = deps.agentEngine || null;
+    this.logger = deps.logger || null;
 
     /** @type {Map<string, { sessionKey: string, partnerId: string, lineId: string, authDir: string, sanitizedKey: string }>} */
     this._sessions = new Map();
@@ -666,6 +667,7 @@ class SessionManager {
     }
 
     const first = batch.items[0] || {};
+    const conversationId = first.conversationId || batch.conversationId || null;
     const sessionKey = first.sessionKey || `pme:${batch.partnerId}`;
     const channel = first.channel || 'whatsapp';
     const uniqueEventKeys = Array.from(new Set((batch.eventKeys || []).filter(Boolean)));
@@ -673,10 +675,10 @@ class SessionManager {
     const checkPausedNow = () => {
       const partner = this.partnerRepository.findById(batch.partnerId);
       const globalPaused = Boolean(partner && Number(partner.is_active) === 0);
-      const convPaused = first.conversationId
+      const convPaused = conversationId
         ? this.pauseController.isPaused({
             partnerId: batch.partnerId,
-            conversationId: first.conversationId,
+            conversationId,
           })
         : false;
       return { paused: globalPaused || convPaused, globalPaused, convPaused };
@@ -684,10 +686,10 @@ class SessionManager {
 
     const prePause = checkPausedNow();
     if (prePause.paused) {
-      if (first.conversationId && batch.text) {
+      if (conversationId && batch.text) {
         this.pauseController.recordPausedMessage({
           partnerId: batch.partnerId,
-          conversationId: first.conversationId,
+          conversationId,
           role: 'customer',
           text: batch.text,
         });
@@ -699,14 +701,14 @@ class SessionManager {
         ok: true,
         paused: true,
         globalPaused: prePause.globalPaused,
-        conversationId: first.conversationId,
+        conversationId,
         consolidatedCount: batch.count,
       };
     }
 
     const pauseFact = this.pauseController.consumePausedContextFact({
       partnerId: batch.partnerId,
-      conversationId: first.conversationId,
+      conversationId,
       clear: true,
     });
 
@@ -714,11 +716,12 @@ class SessionManager {
 
     const turnResult = await this.agentEngine.processTurn({
       partnerId: batch.partnerId,
-      conversationId: first.conversationId,
+      conversationId,
       customerId: first.customerId,
       customerPhone: first.customerPhone,
       clientName: first.clientName,
       message: inputText,
+      rawUserMessage: batch.text,
     });
 
     const replyText = String(turnResult?.text || '').trim();
@@ -727,10 +730,10 @@ class SessionManager {
     const commitRes = this.dbManager.transaction(() => {
       const postPause = checkPausedNow();
       if (postPause.paused) {
-        if (first.conversationId && batch.text) {
+        if (conversationId && batch.text) {
           this.pauseController.recordPausedMessage({
             partnerId: batch.partnerId,
-            conversationId: first.conversationId,
+            conversationId,
             role: 'customer',
             text: batch.text,
           });
@@ -738,7 +741,14 @@ class SessionManager {
         for (const ek of uniqueEventKeys) {
           this.queueRepository.markEventProcessed(ek, sessionKey);
         }
-        return { paused: true, globalPaused: postPause.globalPaused, outbox: null };
+        return {
+          paused: true,
+          globalPaused: postPause.globalPaused,
+          outbox: null,
+          autoPausedAfterSale: false,
+          autoPausedHumanHandoff: false,
+          humanHandoffReason: null,
+        };
       }
 
       let newlyMarked = 0;
@@ -748,11 +758,24 @@ class SessionManager {
         }
       }
       if (uniqueEventKeys.length > 0 && newlyMarked === 0) {
-        return { paused: false, duplicate: true, outbox: null };
+        return {
+          paused: false,
+          duplicate: true,
+          outbox: null,
+          autoPausedAfterSale: false,
+          autoPausedHumanHandoff: false,
+          humanHandoffReason: null,
+        };
       }
 
       if (!replyText) {
-        return { paused: false, outbox: null };
+        return {
+          paused: false,
+          outbox: null,
+          autoPausedAfterSale: false,
+          autoPausedHumanHandoff: false,
+          humanHandoffReason: null,
+        };
       }
 
       const outbox = this.queueRepository.enqueueOutbox({
@@ -765,7 +788,50 @@ class SessionManager {
           readReceiptKey: first.messageKey || null,
         },
       });
-      return { paused: false, outbox };
+
+      let pausedNow = false;
+      const hasHumanHandoff = Boolean(turnResult?.humanHandoff?.triggered);
+      const handoffReason = turnResult?.humanHandoff?.reason || null;
+      if (
+        outbox &&
+        turnResult?.ok === true &&
+        !turnResult?.blocked &&
+        hasHumanHandoff &&
+        this.pauseController &&
+        conversationId
+      ) {
+        const currentPartner = this.partnerRepository?.findById?.(batch.partnerId);
+        const softPauseEnabled = currentPartner?.feature_flags?.softPause !== false;
+        if (softPauseEnabled) {
+          this.pauseController.pause({
+            partnerId: batch.partnerId,
+            conversationId,
+            humanRequested: true,
+          });
+          pausedNow = true;
+          const logFn =
+            typeof this.logger?.info === 'function'
+              ? this.logger.info.bind(this.logger)
+              : console.log;
+          if (handoffReason === 'ORDER_CONFIRMED') {
+            logFn(
+              `[AUTO_PAUSE_POST_SALE] partner=${batch.partnerId} conv=${conversationId} order=${turnResult.humanHandoff.orderId || ''}`
+            );
+          } else {
+            logFn(
+              `[AUTO_PAUSE_HUMAN_HANDOFF] partner=${batch.partnerId} conv=${conversationId} reason=${handoffReason || 'HUMAN_HANDOFF'}`
+            );
+          }
+        }
+      }
+
+      return {
+        paused: false,
+        outbox,
+        autoPausedAfterSale: Boolean(pausedNow && handoffReason === 'ORDER_CONFIRMED'),
+        autoPausedHumanHandoff: Boolean(pausedNow),
+        humanHandoffReason: pausedNow ? handoffReason : null,
+      };
     });
 
     if (commitRes.paused) {
@@ -773,7 +839,7 @@ class SessionManager {
         ok: true,
         paused: true,
         globalPaused: commitRes.globalPaused,
-        conversationId: first.conversationId,
+        conversationId,
         consolidatedCount: batch.count,
       };
     }
@@ -783,6 +849,9 @@ class SessionManager {
       duplicate: Boolean(commitRes.duplicate),
       turnResult,
       outbox: commitRes.outbox,
+      autoPausedAfterSale: Boolean(commitRes.autoPausedAfterSale),
+      autoPausedHumanHandoff: Boolean(commitRes.autoPausedHumanHandoff),
+      humanHandoffReason: commitRes.humanHandoffReason || null,
       consolidatedCount: batch.count,
     };
   }

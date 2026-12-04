@@ -27,6 +27,9 @@ const { AtomicOutputGuard } = require('./AtomicOutputGuard');
 const DEFAULT_MAX_CONTEXT_TOKENS = 4096;
 const HYBRID_OFFERING_NOTICE =
   'Oferecemos produtos e serviços — sobre qual dos dois deseja informações?';
+const HUMAN_HANDOFF_FIRST_TURN_NOTICE =
+  'Durante o atendimento, caso necessite falar com um atendente humano, basta dizer "atendimento humano" que alguém da nossa equipe assume a conversa.';
+const PAUSED_CONTEXT_HEADER = 'CONTEXTO ENQUANTO O ATENDIMENTO ESTAVA PAUSADO';
 
 const CHECKOUT_REJECTION_CODES = new Set([
   'MISSING_CHECKOUT_FIELDS',
@@ -410,6 +413,97 @@ function buildPostCommitFallbackText(committedTransactions = []) {
     return 'Perfeito! Seu pedido foi confirmado com sucesso.';
   }
   return 'Perfeito! Seu agendamento foi confirmado com sucesso.';
+}
+
+/**
+ * Builds the deterministic post-sale human handoff & Soft-Pause notice
+ * appended below the official order receipt when `softPause` is enabled.
+ * @param {Record<string, any> | null | undefined} order
+ * @returns {string}
+ */
+function buildPostSaleHandoffNotice(order) {
+  const deliveryType = String(order?.delivery_type || '').trim().toUpperCase();
+  const actionPhrase =
+    deliveryType === 'DELIVERY'
+      ? 'combinar a entrega'
+      : deliveryType === 'PICKUP'
+        ? 'combinar a retirada'
+        : 'combinar os detalhes do seu pedido';
+
+  const isAfterHours =
+    order?.after_hours_flag === true || Number(order?.after_hours_flag) === 1;
+
+  if (isAfterHours) {
+    const nextOpen = String(order?.next_open_label || '').trim();
+    if (nextOpen) {
+      return `Atendimento encaminhado para nossa equipe humana: assim que iniciarmos o expediente (${nextOpen}), um atendente assumirá esta conversa para ${actionPhrase}. Enquanto isso, o assistente automático ficará pausado por aqui.`;
+    }
+    return `Atendimento encaminhado para nossa equipe humana: assim que iniciarmos o próximo expediente, um atendente assumirá esta conversa para ${actionPhrase}. Enquanto isso, o assistente automático ficará pausado por aqui.`;
+  }
+
+  return `Atendimento encaminhado para nossa equipe humana: em breve um atendente assumirá esta conversa para ${actionPhrase}. A partir de agora, o assistente automático ficará pausado por aqui.`;
+}
+
+/**
+ * Extracts only the current user message text from the current turn,
+ * stripping any `CONTEXTO ENQUANTO O ATENDIMENTO ESTAVA PAUSADO` block
+ * prepended by `SessionManager` on resume.
+ * @param {string} message
+ * @param {string | null} [rawUserMessage=null]
+ * @returns {string}
+ */
+function extractCurrentUserText(message, rawUserMessage = null) {
+  if (typeof rawUserMessage === 'string' && rawUserMessage.trim()) {
+    return rawUserMessage;
+  }
+  const msgStr = String(message || '');
+  if (msgStr.startsWith(PAUSED_CONTEXT_HEADER)) {
+    const sepIdx = msgStr.indexOf('\n\n');
+    return sepIdx >= 0 ? msgStr.slice(sepIdx + 2) : '';
+  }
+  return msgStr;
+}
+
+/**
+ * Deterministically detects explicit customer requests for human handoff,
+ * ignoring accents/case while avoiding false positives on past mentions or
+ * isolated occurrences of "atendente".
+ * @param {string} text
+ * @returns {boolean}
+ */
+function detectHumanHandoffRequest(text) {
+  const normalized = String(text || '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!normalized) return false;
+
+  const patterns = [
+    /\batendimento\s+humano\b/,
+    /\bfalar\s+com\s+(?:um[a]?\s+|o\s+|a\s+)?(?:atendente\s+humano|humano|atendente|pessoa(?:\s+real)?|alguem\s+da\s+equipe)\b/,
+    /\b(?:quero|preciso\s+de|gostaria\s+de|desejo|chama(?:r)?|transfere|transferir\s+para|passa(?:r)?\s+para)\s+(?:um[a]?\s+|o\s+|a\s+)?(?:atendente(?:\s+humano)?|humano|pessoa(?:\s+real)?|equipe\s+humana)\b/,
+  ];
+
+  return patterns.some((re) => re.test(normalized));
+}
+
+/**
+ * Builds the deterministic reply sent when the customer explicitly requests
+ * human handoff, adapting the message when outside store hours.
+ * @param {{ isOpen?: boolean, nextOpenLabel?: string | null } | null | undefined} hoursStatus
+ * @returns {string}
+ */
+function buildCustomerHumanHandoffReply(hoursStatus) {
+  if (hoursStatus?.isOpen === false) {
+    const nextOpen = String(hoursStatus?.nextOpenLabel || '').trim();
+    if (nextOpen) {
+      return `Tudo certo! Encaminhei seu atendimento para nossa equipe humana. Nossa loja física está fechada no momento, mas assim que iniciarmos o expediente (${nextOpen}), um atendente assumirá esta conversa por aqui — enquanto isso, o assistente automático ficará pausado.`;
+    }
+    return 'Tudo certo! Encaminhei seu atendimento para nossa equipe humana. Nossa loja física está fechada no momento, mas assim que iniciarmos o próximo expediente, um atendente assumirá esta conversa por aqui — enquanto isso, o assistente automático ficará pausado.';
+  }
+  return 'Tudo certo! Encaminhei seu atendimento para nossa equipe humana. Em breve um atendente assumirá esta conversa por aqui — a partir de agora, o assistente automático ficará pausado.';
 }
 
 /**
@@ -1062,6 +1156,7 @@ class AgentEngine {
    *   customerPhone?: string | null,
    *   clientName?: string | null,
    *   message: string,
+   *   rawUserMessage?: string | null,
    *   blockHighRiskInjection?: boolean,
    *   signal?: AbortSignal
    * }} params
@@ -1074,6 +1169,7 @@ class AgentEngine {
       customerPhone = null,
       clientName = null,
       message,
+      rawUserMessage = null,
       blockHighRiskInjection = true,
       signal,
     } = params;
@@ -1162,6 +1258,64 @@ class AgentEngine {
         origin: effectiveOrigin,
       },
     });
+
+    const softPauseEnabled = context?.partner?.feature_flags?.softPause !== false;
+    const currentUserText = extractCurrentUserText(inspection.sanitized, rawUserMessage);
+    if (softPauseEnabled && detectHumanHandoffRequest(currentUserText)) {
+      const hoursStatus = this.storeHoursService
+        ? this.storeHoursService.evaluateNow(context.partner, context.storefrontConfig)
+        : { isOpen: true, nextOpenLabel: null };
+      const handoffReply = buildCustomerHumanHandoffReply(hoursStatus);
+
+      if (conversationId && this.conversationRepository) {
+        this.conversationRepository.addMessage({
+          conversationId,
+          partnerId,
+          direction: 'OUTBOUND',
+          role: 'assistant',
+          content: handoffReply,
+          metadata: {
+            providerUsed: 'DETERMINISTIC_HANDOFF',
+            model: 'deterministic-human-handoff',
+            committedCount: 0,
+            offeringMode: context.offeringSummary?.mode || 'EMPTY',
+            origin: effectiveOrigin,
+            humanHandoffReason: 'CUSTOMER_REQUESTED_HUMAN',
+          },
+        });
+      }
+
+      return {
+        ok: true,
+        blocked: false,
+        reason: null,
+        text: handoffReply,
+        receipts: [],
+        guard: {
+          ok: true,
+          blocked: false,
+          reason: null,
+          text: handoffReply,
+          receipts: [],
+          latencyMs: 0,
+        },
+        toolResults: [],
+        committedTransactions: [],
+        offeringSummary: context.offeringSummary,
+        detectedOrigin: context.detectedOrigin || null,
+        humanHandoff: {
+          triggered: true,
+          reason: 'CUSTOMER_REQUESTED_HUMAN',
+          orderId: null,
+          deliveryType: null,
+          afterHours: hoursStatus?.isOpen === false,
+          nextOpenLabel: hoursStatus?.nextOpenLabel || null,
+        },
+        providerUsed: 'DETERMINISTIC_HANDOFF',
+        model: 'deterministic-human-handoff',
+        tokensEstimated: 0,
+      };
+    }
 
     const userTurnContent =
       normalized.text && normalized.text !== inspection.sanitized
@@ -1422,6 +1576,38 @@ class AgentEngine {
         : HYBRID_OFFERING_NOTICE;
     }
 
+    const orderCommit = committedTransactions
+      .filter((c) => c?.type === 'order' && c?.record)
+      .at(-1);
+    let humanHandoff = null;
+    if (orderCommit && softPauseEnabled) {
+      const handoffNotice = buildPostSaleHandoffNotice(orderCommit.record);
+      finalReplyText = finalReplyText
+        ? `${finalReplyText}\n\n${handoffNotice}`
+        : handoffNotice;
+      humanHandoff = {
+        triggered: true,
+        reason: 'ORDER_CONFIRMED',
+        orderId: orderCommit.record.id || null,
+        deliveryType: orderCommit.record.delivery_type || null,
+        afterHours: Boolean(
+          orderCommit.record.after_hours_flag === true ||
+            Number(orderCommit.record.after_hours_flag) === 1
+        ),
+      };
+    }
+
+    if (
+      context.assistantTurnCount === 0 &&
+      softPauseEnabled &&
+      !humanHandoff?.triggered &&
+      !finalReplyText.includes(HUMAN_HANDOFF_FIRST_TURN_NOTICE)
+    ) {
+      finalReplyText = finalReplyText
+        ? `${finalReplyText}\n\n${HUMAN_HANDOFF_FIRST_TURN_NOTICE}`
+        : HUMAN_HANDOFF_FIRST_TURN_NOTICE;
+    }
+
     // 6. Persist OUTBOUND assistant message in SQLite
     this.conversationRepository.addMessage({
       conversationId,
@@ -1447,6 +1633,7 @@ class AgentEngine {
       guard,
       toolResults,
       committedTransactions,
+      humanHandoff,
       offeringSummary: context.offeringSummary,
       detectedOrigin: effectiveOrigin,
       providerUsed,
@@ -1460,16 +1647,26 @@ AgentEngine.analyzeCatalogOfferings = analyzeCatalogOfferings;
 AgentEngine.parseStorefrontMessage = parseStorefrontMessage;
 AgentEngine.classifyConversationOrigin = classifyConversationOrigin;
 AgentEngine.buildMissingCheckoutFallback = buildMissingCheckoutFallback;
+AgentEngine.buildPostSaleHandoffNotice = buildPostSaleHandoffNotice;
+AgentEngine.buildCustomerHumanHandoffReply = buildCustomerHumanHandoffReply;
+AgentEngine.extractCurrentUserText = extractCurrentUserText;
+AgentEngine.detectHumanHandoffRequest = detectHumanHandoffRequest;
 AgentEngine.HYBRID_OFFERING_NOTICE = HYBRID_OFFERING_NOTICE;
+AgentEngine.HUMAN_HANDOFF_FIRST_TURN_NOTICE = HUMAN_HANDOFF_FIRST_TURN_NOTICE;
 
 module.exports = {
   AgentEngine,
   AGENT_TOOL_DEFINITIONS,
   DEFAULT_MAX_CONTEXT_TOKENS,
   HYBRID_OFFERING_NOTICE,
+  HUMAN_HANDOFF_FIRST_TURN_NOTICE,
   analyzeCatalogOfferings,
   parseStorefrontMessage,
   classifyConversationOrigin,
   buildMissingCheckoutFallback,
+  buildPostSaleHandoffNotice,
+  buildCustomerHumanHandoffReply,
+  extractCurrentUserText,
+  detectHumanHandoffRequest,
   estimateTokens,
 };
