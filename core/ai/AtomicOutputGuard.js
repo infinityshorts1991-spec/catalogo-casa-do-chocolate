@@ -355,10 +355,19 @@ function formatDeterministicReceipt(commit) {
       commit.storefrontConfig?.pix_key || o.checkout_metadata?.pixKey || null;
     const pixKeyType =
       commit.storefrontConfig?.pix_key_type || o.checkout_metadata?.pixKeyType || null;
+    const rawPixHolderName =
+      commit.storefrontConfig?.pix_holder_name || o.checkout_metadata?.pixHolderName || null;
+    const pixHolderName =
+      rawPixHolderName && String(rawPixHolderName).trim()
+        ? String(rawPixHolderName).trim()
+        : null;
     if (hasPixPayment && pixKey) {
       lines.push(
         `Chave Pix da loja: ${pixKey}${pixKeyType ? ` (${pixKeyType})` : ''}`
       );
+      if (pixHolderName) {
+        lines.push(`Favorecido / Titular Pix: ${pixHolderName}`);
+      }
     }
 
     if (o.notes) {

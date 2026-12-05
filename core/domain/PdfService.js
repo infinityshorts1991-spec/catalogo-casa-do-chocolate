@@ -414,10 +414,21 @@ class PdfService {
         storefrontConfig?.pix_key || record.checkout_metadata?.pixKey || null;
       const pixKeyType =
         storefrontConfig?.pix_key_type || record.checkout_metadata?.pixKeyType || null;
+      const rawPixHolderName =
+        storefrontConfig?.pix_holder_name || record.checkout_metadata?.pixHolderName || null;
+      const pixHolderName =
+        rawPixHolderName && String(rawPixHolderName).trim()
+          ? String(rawPixHolderName).trim()
+          : null;
       if (hasPixSplit && pixKey) {
         lines.push(
           `Chave Pix da loja: ${PdfService.sanitizeField(pixKey)}${pixKeyType ? ` (${PdfService.sanitizeField(pixKeyType)})` : ''}`
         );
+        if (pixHolderName) {
+          lines.push(
+            `Favorecido / Titular Pix: ${PdfService.sanitizeField(pixHolderName)}`
+          );
+        }
       }
 
       if (record.notes) {

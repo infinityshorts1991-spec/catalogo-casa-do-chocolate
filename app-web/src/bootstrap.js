@@ -3,6 +3,10 @@
 const { mountAutonmaxUI } = require('./config/FrontendInitConfig');
 const { AuthScreen } = require('./components/AuthScreen');
 const { WhatsAppQrModal } = require('./components/WhatsAppQrModal');
+const {
+  RealtimeStreamClient,
+  shouldViewHandleEvent,
+} = require('./sync/RealtimeStreamClient');
 
 function readFileAsDataUrl(file) {
   return new Promise((resolve, reject) => {
@@ -148,7 +152,119 @@ function initBrowserApp() {
     ordersCount: 0,
     ordersTodayCount: 0,
     waStatus: 'DISCONNECTED',
+    hasDirtyForm: false,
+    pendingRealtimeRefresh: false,
+    realtimeHydrating: false,
+    realtimeTimer: null,
+    focusoutTimer: null,
   };
+
+  function clearRealtimeTimers() {
+    if (state.realtimeTimer) {
+      clearTimeout(state.realtimeTimer);
+      state.realtimeTimer = null;
+    }
+    if (state.focusoutTimer) {
+      clearTimeout(state.focusoutTimer);
+      state.focusoutTimer = null;
+    }
+  }
+
+  function isUserEditingUnsafeToRerender() {
+    if (typeof document !== 'undefined') {
+      const activeEl = document.activeElement;
+      if (activeEl && root.contains(activeEl)) {
+        const tag = String(activeEl.tagName || '').toUpperCase();
+        if (
+          tag === 'INPUT' ||
+          tag === 'TEXTAREA' ||
+          tag === 'SELECT' ||
+          activeEl.isContentEditable
+        ) {
+          return true;
+        }
+      }
+    }
+
+    if (
+      state.catalogFormOpen === true ||
+      Boolean(state.catalogPendingPhotoDataUrl) ||
+      state.catalogPhotoRemoved === true
+    ) {
+      return true;
+    }
+
+    if (
+      Boolean(state.sfPendingLogoDataUrl) ||
+      Boolean(state.sfPendingCoverDataUrl) ||
+      state.sfLogoRemoved === true ||
+      state.sfCoverRemoved === true
+    ) {
+      return true;
+    }
+
+    if (ui.activeView === 'conversations') {
+      const opInput = root.querySelector('[data-operator-form] input[name="text"]');
+      if (opInput && String(opInput.value || '').trim().length > 0) {
+        return true;
+      }
+    }
+
+    if (ui.activeView === 'storefront') {
+      const catForm = root.querySelector('[data-sf-category-form]');
+      if (catForm) {
+        const catName = String(catForm.querySelector('[name="name"]')?.value || '').trim();
+        const catDesc = String(catForm.querySelector('[name="description"]')?.value || '').trim();
+        if (catName.length > 0 || catDesc.length > 0 || state.hasDirtyForm === true) {
+          return true;
+        }
+      }
+    }
+
+    if (
+      state.hasDirtyForm === true &&
+      (ui.activeView === 'dashboard' || ui.activeView === 'storefront')
+    ) {
+      return true;
+    }
+
+    return false;
+  }
+
+  function captureScrollPosition() {
+    const windowY = typeof window !== 'undefined' ? Number(window.scrollY || 0) : 0;
+    let msgBoxFound = false;
+    let msgWasAtBottom = false;
+    let msgScrollTop = 0;
+    if (ui.activeView === 'conversations') {
+      const msgBox = root.querySelector('[data-conv-history] div[style*="overflow-y"]');
+      if (msgBox) {
+        msgBoxFound = true;
+        msgScrollTop = Number(msgBox.scrollTop || 0);
+        msgWasAtBottom =
+          Number(msgBox.scrollHeight || 0) -
+            msgScrollTop -
+            Number(msgBox.clientHeight || 0) <
+          48;
+      }
+    }
+    return { windowY, msgBoxFound, msgWasAtBottom, msgScrollTop };
+  }
+
+  function restoreScrollPosition(snap) {
+    if (!snap) return;
+    if (typeof window !== 'undefined' && typeof window.scrollTo === 'function') {
+      window.scrollTo(0, snap.windowY || 0);
+    }
+    if (snap.msgBoxFound && ui.activeView === 'conversations') {
+      const nextMsgBox = root.querySelector('[data-conv-history] div[style*="overflow-y"]');
+      if (nextMsgBox) {
+        nextMsgBox.scrollTop = snap.msgWasAtBottom
+          ? nextMsgBox.scrollHeight
+          : snap.msgScrollTop;
+      }
+    }
+  }
 
   function stopQrPolling() {
     if (state.qrPollTimer) {
@@ -452,6 +568,7 @@ function initBrowserApp() {
     const form = root.querySelector('[data-sf-settings-form]');
     if (!form || !state.sfConfig) return;
     const fd = new FormData(form);
+    const noticeEnabled = Boolean(form.querySelector('[name="noticeEnabled"]')?.checked);
     state.sfConfig = {
       ...state.sfConfig,
       slug: String(fd.get('slug') || state.sfConfig.slug || ''),
@@ -465,7 +582,12 @@ function initBrowserApp() {
       phone: String(fd.get('phone') || ''),
       pix_key_type: String(fd.get('pixKeyType') || ''),
       pix_key: String(fd.get('pixKey') || ''),
+      pix_holder_name: String(fd.get('pixHolderName') || ''),
       max_credit_installments: Number(fd.get('maxCreditInstallments') || 1),
+      notice_enabled: noticeEnabled ? 1 : 0,
+      notice_title: String(fd.get('noticeTitle') || ''),
+      notice_message: String(fd.get('noticeMessage') || ''),
+      notice_style: String(fd.get('noticeStyle') || state.sfConfig.notice_style || 'INFO'),
       contact_info: String(fd.get('contactInfo') || ''),
       footer_text: String(fd.get('footerText') || ''),
     };
@@ -513,7 +635,22 @@ function initBrowserApp() {
         ui.render({ channel: qrData });
       } else if (ui.activeView === 'dashboard') {
         state.waStatus = state.waModalData.status;
-        renderDashboardLocal();
+        if (state.waModalOpen || isUserEditingUnsafeToRerender()) {
+          const waStatusEl = root.querySelector('[data-wa-status-label]');
+          if (waStatusEl) {
+            waStatusEl.textContent =
+              state.waStatus === 'CONNECTED'
+                ? 'Conectado (Socket Ativo)'
+                : state.waStatus === 'PAIRING_READY'
+                  ? 'Pronto para parear'
+                  : state.waStatus === 'STANDBY'
+                    ? 'Standby'
+                    : 'Desconectado';
+          }
+          state.pendingRealtimeRefresh = true;
+        } else {
+          renderDashboardLocal();
+        }
       }
 
       if (
@@ -530,9 +667,77 @@ function initBrowserApp() {
     }
   }
 
+  async function runSafeRealtimeRefresh() {
+    if (!state.token || !state.partner) return;
+    if (state.realtimeHydrating) {
+      state.pendingRealtimeRefresh = true;
+      return;
+    }
+    if (isUserEditingUnsafeToRerender()) {
+      state.pendingRealtimeRefresh = true;
+      return;
+    }
+    state.pendingRealtimeRefresh = false;
+    state.realtimeHydrating = true;
+    try {
+      await hydrateActiveView({ silent: true });
+    } finally {
+      state.realtimeHydrating = false;
+      if (state.pendingRealtimeRefresh && !isUserEditingUnsafeToRerender()) {
+        scheduleRealtimeRefresh('pending_flush');
+      }
+    }
+  }
+
+  function scheduleRealtimeRefresh(_reason = 'sse') {
+    if (!state.token || !state.partner) return;
+    if (state.realtimeTimer) {
+      clearTimeout(state.realtimeTimer);
+    }
+    state.realtimeTimer = setTimeout(() => {
+      state.realtimeTimer = null;
+      runSafeRealtimeRefresh();
+    }, 400);
+  }
+
+  function flushPendingRealtimeRefresh() {
+    if (state.pendingRealtimeRefresh && !isUserEditingUnsafeToRerender()) {
+      scheduleRealtimeRefresh('post_edit_flush');
+    }
+  }
+
+  const realtimeClient = new RealtimeStreamClient({
+    getBaseUrl: () => state.apiBaseUrl || '',
+    getToken: () => state.token,
+    onEvent: (evt) => {
+      const eventType = evt?.event;
+      if (!eventType || eventType === 'connected') return;
+
+      if (
+        (eventType === 'channel.qr_updated' || eventType === 'channel.status_changed') &&
+        (state.waModalOpen || ui.activeView === 'channel')
+      ) {
+        refreshWaQr({ wait: false });
+        return;
+      }
+
+      if (
+        shouldViewHandleEvent(ui.activeView, eventType, {
+          waModalOpen: state.waModalOpen,
+        })
+      ) {
+        scheduleRealtimeRefresh(eventType);
+      }
+    },
+  });
+
   async function executeLogout() {
+    realtimeClient.stop();
+    clearRealtimeTimers();
     stopQrPolling();
     state.waModalOpen = false;
+    state.hasDirtyForm = false;
+    state.pendingRealtimeRefresh = false;
     renderWaModal();
     await ui.ports.secureAuth.clearToken();
     await ui.ports.storage.remove('partner_config', 'active_partner').catch(() => { });
@@ -567,8 +772,9 @@ function initBrowserApp() {
     renderAuthGate();
   }
 
-  async function hydrateActiveView() {
+  async function hydrateActiveView(options = {}) {
     if (!state.token || !state.partner) return;
+    const silent = Boolean(options?.silent);
     const pid = encodeURIComponent(state.partner.id || state.partner.partnerId);
     const today = getLocalDateStr();
 
@@ -582,6 +788,10 @@ function initBrowserApp() {
           apiFetch('/api/v1/channels/sessions').catch(() => []),
           apiFetch(`/api/v1/partners/${pid}/storefront/dashboard`).catch(() => state.sfDashboard),
         ]);
+        if (silent && isUserEditingUnsafeToRerender()) {
+          state.pendingRealtimeRefresh = true;
+          return;
+        }
         if (config) state.partner = { ...state.partner, ...config };
         state.catalogItems = Array.isArray(catalog) ? catalog : [];
         if (sfDash) state.sfDashboard = sfDash;
@@ -608,7 +818,9 @@ function initBrowserApp() {
         state.waStatus = firstSess?.status || state.waModalData.status || 'DISCONNECTED';
 
         await persistLocalSnapshot();
+        const scrollSnap = silent ? captureScrollPosition() : null;
         renderDashboardLocal();
+        if (silent) restoreScrollPosition(scrollSnap);
       } else if (ui.activeView === 'storefront') {
         const qs = new URLSearchParams();
         if (state.sfDateFrom) qs.set('dateFrom', state.sfDateFrom);
@@ -620,38 +832,71 @@ function initBrowserApp() {
           apiFetch(`/api/v1/partners/${pid}/storefront/categories`).catch(() => state.sfCategories),
           apiFetch(`/api/v1/partners/${pid}/catalog`).catch(() => state.catalogItems),
         ]);
+        if (silent && isUserEditingUnsafeToRerender()) {
+          state.pendingRealtimeRefresh = true;
+          return;
+        }
         if (sfCfg) state.sfConfig = sfCfg;
         if (sfDash) state.sfDashboard = sfDash;
         state.sfCategories = Array.isArray(sfCats) ? sfCats : [];
         state.catalogItems = Array.isArray(items) ? items : [];
         await persistLocalSnapshot();
+        const scrollSnap = silent ? captureScrollPosition() : null;
         renderStorefrontState();
+        if (silent) restoreScrollPosition(scrollSnap);
       } else if (ui.activeView === 'catalog') {
         const [items, sfCats] = await Promise.all([
           apiFetch(`/api/v1/partners/${pid}/catalog`).catch(() => state.catalogItems),
           apiFetch(`/api/v1/partners/${pid}/storefront/categories`).catch(() => state.sfCategories),
         ]);
+        if (silent && isUserEditingUnsafeToRerender()) {
+          state.pendingRealtimeRefresh = true;
+          return;
+        }
         state.catalogItems = Array.isArray(items) ? items : [];
         state.sfCategories = Array.isArray(sfCats) ? sfCats : [];
         await persistLocalSnapshot();
+        const scrollSnap = silent ? captureScrollPosition() : null;
         renderCatalogState();
+        if (silent) restoreScrollPosition(scrollSnap);
       } else if (ui.activeView === 'appointments') {
         const appts = await apiFetch(`/api/v1/partners/${pid}/appointments`).catch(() => []);
+        if (silent && isUserEditingUnsafeToRerender()) {
+          state.pendingRealtimeRefresh = true;
+          return;
+        }
         state.appointments = Array.isArray(appts) ? appts : [];
+        const scrollSnap = silent ? captureScrollPosition() : null;
         ui.render({ appointments: state.appointments });
+        if (silent) restoreScrollPosition(scrollSnap);
       } else if (ui.activeView === 'orders') {
         const orders = await apiFetch(`/api/v1/partners/${pid}/orders`).catch(() => []);
+        if (silent && isUserEditingUnsafeToRerender()) {
+          state.pendingRealtimeRefresh = true;
+          return;
+        }
         state.orders = Array.isArray(orders) ? orders : [];
+        const scrollSnap = silent ? captureScrollPosition() : null;
         ui.render({ orders: state.orders });
+        if (silent) restoreScrollPosition(scrollSnap);
       } else if (ui.activeView === 'conversations') {
         const convs = await apiFetch(`/api/v1/partners/${pid}/conversations`).catch(() => []);
+        const msgs = state.selectedConvId
+          ? await apiFetch(
+              `/api/v1/partners/${pid}/conversations/${encodeURIComponent(state.selectedConvId)}/messages`
+            ).catch(() => state.convMessages)
+          : [];
+        if (silent && isUserEditingUnsafeToRerender()) {
+          state.pendingRealtimeRefresh = true;
+          return;
+        }
         state.conversations = Array.isArray(convs) ? convs : [];
         if (state.selectedConvId) {
-          state.convMessages = await apiFetch(
-            `/api/v1/partners/${pid}/conversations/${encodeURIComponent(state.selectedConvId)}/messages`
-          ).catch(() => []);
+          state.convMessages = Array.isArray(msgs) ? msgs : [];
         }
+        const scrollSnap = silent ? captureScrollPosition() : null;
         renderConversationsState();
+        if (silent) restoreScrollPosition(scrollSnap);
       } else if (ui.activeView === 'channel') {
         const sessions = await apiFetch('/api/v1/channels/sessions').catch(() => []);
         const current = sessions[0] || {};
@@ -660,7 +905,9 @@ function initBrowserApp() {
           await refreshWaQr({ wait: false });
         } else {
           stopQrPolling();
+          const scrollSnap = silent ? captureScrollPosition() : null;
           ui.render({ channel: { status: 'DISCONNECTED' } });
+          if (silent) restoreScrollPosition(scrollSnap);
         }
       } else {
         stopQrPolling();
@@ -685,7 +932,9 @@ function initBrowserApp() {
         await persistLocalSnapshot();
         renderAuthGate();
         await hydrateActiveView();
+        realtimeClient.start();
       } else {
+        realtimeClient.stop();
         await ui.ports.secureAuth.clearToken();
         state.token = null;
         renderAuthGate();
@@ -694,6 +943,7 @@ function initBrowserApp() {
       const status = Number(err?.status || 0);
       const isAuthRejected = status === 401 || status === 403 || status === 404;
       if (isAuthRejected) {
+        realtimeClient.stop();
         await ui.ports.secureAuth.clearToken();
         state.token = null;
         state.partner = null;
@@ -707,7 +957,9 @@ function initBrowserApp() {
       if (rehydrated && state.token && state.partner) {
         renderAuthGate();
         renderDashboardLocal();
+        realtimeClient.start();
       } else {
+        realtimeClient.stop();
         state.token = null;
         state.partner = null;
         renderAuthGate();
@@ -863,6 +1115,7 @@ function initBrowserApp() {
         await persistLocalSnapshot();
         renderAuthGate();
         await hydrateActiveView();
+        realtimeClient.start();
       } catch (err) {
         state.authError = err.message || 'Falha na autenticação.';
         renderAuthGate();
@@ -879,6 +1132,7 @@ function initBrowserApp() {
         state.waModalOpen = false;
         stopQrPolling();
         renderWaModal();
+        flushPendingRealtimeRefresh();
       } else if (action === 'force-qr') {
         state.waModalData = { ...state.waModalData, qrCodeBase64: null, status: 'PAIRING_READY' };
         renderWaModal();
@@ -903,6 +1157,7 @@ function initBrowserApp() {
   root.addEventListener('input', (ev) => {
     if (ev.target?.matches?.('[data-specialize-field="differentiators"]')) {
       state.specializeDifferentiators = ev.target.value || '';
+      state.hasDirtyForm = true;
       return;
     }
     if (ev.target?.matches?.('[data-catalog-search]')) {
@@ -913,10 +1168,31 @@ function initBrowserApp() {
         input.focus();
         input.setSelectionRange(input.value.length, input.value.length);
       }
+      return;
+    }
+    if (
+      ev.target?.closest?.('[data-view="dashboard"], [data-view="storefront"]') &&
+      ev.target?.matches?.('input, textarea, select')
+    ) {
+      state.hasDirtyForm = true;
     }
   });
 
+  root.addEventListener('focusout', () => {
+    if (!state.pendingRealtimeRefresh) return;
+    if (state.focusoutTimer) clearTimeout(state.focusoutTimer);
+    state.focusoutTimer = setTimeout(() => {
+      state.focusoutTimer = null;
+      if (state.pendingRealtimeRefresh && !isUserEditingUnsafeToRerender()) {
+        runSafeRealtimeRefresh();
+      }
+    }, 150);
+  });
+
   root.addEventListener('change', async (ev) => {
+    if (ev.target?.matches?.('[data-wh-field], [data-wh-use-weekly]')) {
+      state.hasDirtyForm = true;
+    }
     if (ev.target?.matches?.('[data-wh-field]')) {
       const useWeeklyEl = root.querySelector('[data-wh-use-weekly]');
       if (useWeeklyEl) useWeeklyEl.checked = true;
@@ -984,6 +1260,7 @@ function initBrowserApp() {
 
     const sfMediaKind = ev.target?.getAttribute?.('data-sf-media-file');
     if (sfMediaKind && ev.target.files?.length) {
+      state.hasDirtyForm = true;
       syncSfSettingsDraft();
       const file = ev.target.files[0];
       try {
@@ -1064,8 +1341,16 @@ function initBrowserApp() {
       return;
     }
 
+    if (
+      ev.target?.closest?.('[data-sf-settings-form], [data-sf-category-form]') ||
+      ev.target?.matches?.('[data-sf-holiday-toggle], [data-sf-holiday-reason], [data-sf-date-from], [data-sf-date-to]')
+    ) {
+      state.hasDirtyForm = true;
+    }
+
     const uploadKind = ev.target?.getAttribute?.('data-pme-upload');
     if (uploadKind && ev.target.files?.length) {
+      state.hasDirtyForm = true;
       syncPmeFieldsIntoState();
       state.pmeSaveFeedback = null;
       const files = Array.from(ev.target.files);
@@ -1192,6 +1477,7 @@ function initBrowserApp() {
         state.catalogFormError = '';
         state.catalogPendingPhotoDataUrl = null;
         state.catalogPhotoRemoved = false;
+        state.pendingRealtimeRefresh = false;
         if (ui.activeView === 'storefront') {
           state.sfFeedback = { ok: true, message: 'Item do catálogo salvo na vitrine!' };
         }
@@ -1249,6 +1535,8 @@ function initBrowserApp() {
         state.sfCatFormOpen = false;
         state.sfEditingCat = null;
         state.sfCatError = '';
+        state.hasDirtyForm = false;
+        state.pendingRealtimeRefresh = false;
         state.sfFeedback = { ok: true, message: 'Categoria salva com sucesso!' };
         await hydrateActiveView();
       } catch (err) {
@@ -1284,6 +1572,9 @@ function initBrowserApp() {
           });
         }
 
+        const noticeEnabled = Boolean(
+          ev.target.querySelector('[name="noticeEnabled"]')?.checked
+        );
         const patch = {
           slug: String(fd.get('slug') || '').trim().toLowerCase(),
           title: String(fd.get('title') || '').trim(),
@@ -1296,10 +1587,16 @@ function initBrowserApp() {
           phone: String(fd.get('phone') || '').trim(),
           pixKeyType: String(fd.get('pixKeyType') || '').trim() || null,
           pixKey: String(fd.get('pixKey') || '').trim() || null,
+          pixHolderName: String(fd.get('pixHolderName') || '').trim() || null,
           maxCreditInstallments: Math.max(
             1,
             Math.min(24, Math.floor(Number(fd.get('maxCreditInstallments') || 1)))
           ),
+          noticeEnabled,
+          noticeTitle:
+            String(fd.get('noticeTitle') || '').replace(/[\r\n]+/g, ' ').trim() || null,
+          noticeMessage: String(fd.get('noticeMessage') || '').trim() || null,
+          noticeStyle: String(fd.get('noticeStyle') || 'INFO').trim().toUpperCase() || 'INFO',
           contactInfo: String(fd.get('contactInfo') || ''),
           footerText: String(fd.get('footerText') || ''),
         };
@@ -1313,6 +1610,8 @@ function initBrowserApp() {
         state.sfPendingCoverDataUrl = null;
         state.sfLogoRemoved = false;
         state.sfCoverRemoved = false;
+        state.hasDirtyForm = false;
+        state.pendingRealtimeRefresh = false;
         state.sfFeedback = {
           ok: true,
           message: 'Configurações da vitrine salvas com sucesso!',
@@ -1346,6 +1645,7 @@ function initBrowserApp() {
           text,
         });
       });
+      state.pendingRealtimeRefresh = false;
       await hydrateActiveView();
     }
   });
@@ -1366,11 +1666,13 @@ function initBrowserApp() {
     if (sfTabBtn) {
       state.sfTab = sfTabBtn.getAttribute('data-sf-tab') || 'overview';
       state.sfFeedback = null;
+      state.hasDirtyForm = false;
       state.catalogFormOpen = false;
       state.catalogEditingItem = null;
       state.catalogPendingPhotoDataUrl = null;
       state.catalogPhotoRemoved = false;
       renderStorefrontState();
+      flushPendingRealtimeRefresh();
       return;
     }
 
@@ -1388,6 +1690,7 @@ function initBrowserApp() {
     const navCatalogBtn = ev.target.closest('[data-nav-catalog]');
     if (navCatalogBtn) {
       state.catalogFilter = navCatalogBtn.getAttribute('data-nav-catalog') || 'ALL';
+      state.hasDirtyForm = false;
       state.catalogFormOpen = false;
       state.catalogEditingItem = null;
       state.catalogPendingPhotoDataUrl = null;
@@ -1400,6 +1703,7 @@ function initBrowserApp() {
     const navBtn = ev.target.closest('[data-nav-view]');
     if (navBtn) {
       const viewId = navBtn.getAttribute('data-nav-view');
+      state.hasDirtyForm = false;
       ui.navigate(viewId);
       await hydrateActiveView();
       return;
@@ -1445,7 +1749,9 @@ function initBrowserApp() {
       state.sfCatFormOpen = false;
       state.sfEditingCat = null;
       state.sfCatError = '';
+      state.hasDirtyForm = false;
       renderStorefrontState();
+      flushPendingRealtimeRefresh();
       return;
     }
 
@@ -1505,6 +1811,8 @@ function initBrowserApp() {
             body: JSON.stringify({ manualClosedOverride, manualClosedReason }),
           });
           if (updated) state.sfConfig = updated;
+          state.hasDirtyForm = false;
+          state.pendingRealtimeRefresh = false;
           state.sfFeedback = {
             ok: true,
             message: manualClosedOverride
@@ -1521,6 +1829,8 @@ function initBrowserApp() {
       if (sfAction === 'refresh-dashboard') {
         state.sfDateFrom = root.querySelector('[data-sf-date-from]')?.value || '';
         state.sfDateTo = root.querySelector('[data-sf-date-to]')?.value || '';
+        state.hasDirtyForm = false;
+        state.pendingRealtimeRefresh = false;
         await hydrateActiveView();
         return;
       }
@@ -1528,6 +1838,7 @@ function initBrowserApp() {
 
     const removePdfIdx = ev.target.closest('[data-remove-pdf]')?.getAttribute('data-remove-pdf');
     if (removePdfIdx !== undefined && removePdfIdx !== null && state.partner) {
+      state.hasDirtyForm = true;
       syncPmeFieldsIntoState();
       const list = Array.isArray(state.partner.pdfFiles) ? [...state.partner.pdfFiles] : [];
       list.splice(Number(removePdfIdx), 1);
@@ -1538,6 +1849,7 @@ function initBrowserApp() {
 
     const removeImgIdx = ev.target.closest('[data-remove-img]')?.getAttribute('data-remove-img');
     if (removeImgIdx !== undefined && removeImgIdx !== null && state.partner) {
+      state.hasDirtyForm = true;
       syncPmeFieldsIntoState();
       const list = Array.isArray(state.partner.imageFiles) ? [...state.partner.imageFiles] : [];
       list.splice(Number(removeImgIdx), 1);
@@ -1563,6 +1875,7 @@ function initBrowserApp() {
       state.catalogPendingPhotoDataUrl = null;
       state.catalogPhotoRemoved = false;
       renderCurrentCatalogOrStorefront();
+      flushPendingRealtimeRefresh();
       return;
     }
 
@@ -1795,6 +2108,7 @@ function initBrowserApp() {
           }),
         });
         state.partner.personalityPrompt = res.compiledPrompt;
+        state.hasDirtyForm = true;
         state.specializing = false;
         state.specializeFeedback = {
           ok: true,
@@ -1819,6 +2133,8 @@ function initBrowserApp() {
           body: JSON.stringify(patch),
         });
         if (updated) state.partner = { ...state.partner, ...updated };
+        state.hasDirtyForm = false;
+        state.pendingRealtimeRefresh = false;
         state.pmeSaveFeedback = {
           ok: true,
           message: 'Alterações do Max salvas no banco com sucesso!',
@@ -1854,6 +2170,22 @@ function initBrowserApp() {
       await refreshWaQr({ force: false, wait: true });
     }
   });
+
+  if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+    window.addEventListener('online', () => {
+      if (!state.token || !state.partner) return;
+      realtimeClient.reconnectNow();
+      scheduleRealtimeRefresh('online');
+    });
+  }
+
+  if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden || !state.token || !state.partner) return;
+      realtimeClient.reconnectNow();
+      scheduleRealtimeRefresh('visibilitychange');
+    });
+  }
 
   renderAuthGate();
   restoreSession();

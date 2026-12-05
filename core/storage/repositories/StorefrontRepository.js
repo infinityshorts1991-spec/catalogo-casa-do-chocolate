@@ -29,6 +29,7 @@ const RESERVED_SLUGS = new Set([
 
 const SLUG_RE = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 const VALID_PIX_KEY_TYPES = new Set(['CPF', 'CNPJ', 'EMAIL', 'PHONE', 'EVP']);
+const VALID_NOTICE_STYLES = new Set(['INFO', 'HIGHLIGHT', 'WARNING']);
 
 function createRepoError(code, message, statusCode = 400, details = {}) {
   const err = new Error(message);
@@ -62,6 +63,10 @@ function hydrateConfig(row) {
     published: Number(plain.published ?? 0),
     max_credit_installments: Number(plain.max_credit_installments ?? 1),
     manual_closed_override: Number(plain.manual_closed_override ?? 0),
+    notice_enabled: Number(plain.notice_enabled ?? 0),
+    notice_title: plain.notice_title || null,
+    notice_message: plain.notice_message || null,
+    notice_style: VALID_NOTICE_STYLES.has(plain.notice_style) ? plain.notice_style : 'INFO',
   };
 }
 
@@ -167,13 +172,53 @@ class StorefrontRepository {
       const slug = this._allocateUniqueStoreSlug(db, preferredSlug, partnerId);
       const published = defaults.published !== undefined ? Number(Boolean(defaults.published)) : 0;
 
+      const rawDefaultPixHolder =
+        defaults.pix_holder_name ?? defaults.pixHolderName ?? null;
+      const defaultPixHolder =
+        rawDefaultPixHolder !== null &&
+        rawDefaultPixHolder !== undefined &&
+        String(rawDefaultPixHolder).trim() !== ''
+          ? String(rawDefaultPixHolder).trim()
+          : null;
+
+      const defaultNoticeEnabled = Number(
+        Boolean(defaults.notice_enabled ?? defaults.noticeEnabled ?? false)
+      );
+      const rawDefaultNoticeTitle =
+        defaults.notice_title ?? defaults.noticeTitle ?? null;
+      const cleanedDefaultNoticeTitle =
+        rawDefaultNoticeTitle !== null && rawDefaultNoticeTitle !== undefined
+          ? String(rawDefaultNoticeTitle).replace(/[\r\n]+/g, ' ').trim().slice(0, 120)
+          : '';
+      const defaultNoticeTitle = cleanedDefaultNoticeTitle !== '' ? cleanedDefaultNoticeTitle : null;
+
+      const rawDefaultNoticeMessage =
+        defaults.notice_message ?? defaults.noticeMessage ?? null;
+      const cleanedDefaultNoticeMessage =
+        rawDefaultNoticeMessage !== null && rawDefaultNoticeMessage !== undefined
+          ? String(rawDefaultNoticeMessage).trim().slice(0, 600)
+          : '';
+      const defaultNoticeMessage =
+        cleanedDefaultNoticeMessage !== '' ? cleanedDefaultNoticeMessage : null;
+
+      const rawDefaultNoticeStyle =
+        defaults.notice_style ?? defaults.noticeStyle ?? null;
+      const normalizedDefaultNoticeStyle =
+        rawDefaultNoticeStyle !== null && rawDefaultNoticeStyle !== undefined
+          ? String(rawDefaultNoticeStyle).trim().toUpperCase()
+          : 'INFO';
+      const defaultNoticeStyle = VALID_NOTICE_STYLES.has(normalizedDefaultNoticeStyle)
+        ? normalizedDefaultNoticeStyle
+        : 'INFO';
+
       db.prepare(
         `INSERT INTO storefront_configs (
           partner_id, slug, published, title, subtitle, hero_text, footer_text,
           store_emoji, whatsapp_override, phone, contact_info, cover_url, logo_url,
-          color_primary, color_accent, pix_key, pix_key_type,
-          max_credit_installments, manual_closed_override, manual_closed_reason
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          color_primary, color_accent, pix_key, pix_key_type, pix_holder_name,
+          max_credit_installments, manual_closed_override, manual_closed_reason,
+          notice_enabled, notice_title, notice_message, notice_style
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       ).run(
         partnerId,
         slug,
@@ -192,9 +237,14 @@ class StorefrontRepository {
         String(defaults.color_accent ?? defaults.colorAccent ?? '#d97706'),
         defaults.pix_key ?? defaults.pixKey ?? null,
         defaults.pix_key_type ?? defaults.pixKeyType ?? null,
+        defaultPixHolder,
         Number(defaults.max_credit_installments ?? defaults.maxCreditInstallments ?? 1),
         Number(Boolean(defaults.manual_closed_override ?? defaults.manualClosedOverride ?? false)),
-        defaults.manual_closed_reason ?? defaults.manualClosedReason ?? null
+        defaults.manual_closed_reason ?? defaults.manualClosedReason ?? null,
+        defaultNoticeEnabled,
+        defaultNoticeTitle,
+        defaultNoticeMessage,
+        defaultNoticeStyle
       );
 
       return hydrateConfig(
@@ -382,6 +432,17 @@ class StorefrontRepository {
         pixKeyType = null;
       }
 
+      const rawPixHolderName =
+        patch.pix_holder_name !== undefined || patch.pixHolderName !== undefined
+          ? patch.pix_holder_name ?? patch.pixHolderName
+          : existing.pix_holder_name;
+      const pixHolderName =
+        rawPixHolderName !== null &&
+        rawPixHolderName !== undefined &&
+        String(rawPixHolderName).trim() !== ''
+          ? String(rawPixHolderName).trim()
+          : null;
+
       const rawMaxInstallments =
         patch.max_credit_installments !== undefined || patch.maxCreditInstallments !== undefined
           ? patch.max_credit_installments ?? patch.maxCreditInstallments
@@ -415,6 +476,61 @@ class StorefrontRepository {
           ? String(rawClosedReason).trim()
           : null;
 
+      const noticeEnabled =
+        patch.notice_enabled !== undefined || patch.noticeEnabled !== undefined
+          ? Number(
+              Boolean(
+                patch.notice_enabled !== undefined ? patch.notice_enabled : patch.noticeEnabled
+              )
+            )
+          : existing.notice_enabled;
+
+      let noticeTitle = existing.notice_title ?? null;
+      if (patch.notice_title !== undefined || patch.noticeTitle !== undefined) {
+        const rawNoticeTitle =
+          patch.notice_title !== undefined ? patch.notice_title : patch.noticeTitle;
+        const cleanedTitle =
+          rawNoticeTitle !== null && rawNoticeTitle !== undefined
+            ? String(rawNoticeTitle).replace(/[\r\n]+/g, ' ').trim().slice(0, 120)
+            : '';
+        noticeTitle = cleanedTitle !== '' ? cleanedTitle : null;
+      }
+
+      let noticeMessage = existing.notice_message ?? null;
+      if (patch.notice_message !== undefined || patch.noticeMessage !== undefined) {
+        const rawNoticeMessage =
+          patch.notice_message !== undefined ? patch.notice_message : patch.noticeMessage;
+        const cleanedMessage =
+          rawNoticeMessage !== null && rawNoticeMessage !== undefined
+            ? String(rawNoticeMessage).trim().slice(0, 600)
+            : '';
+        noticeMessage = cleanedMessage !== '' ? cleanedMessage : null;
+      }
+
+      let noticeStyle = existing.notice_style || 'INFO';
+      if (patch.notice_style !== undefined || patch.noticeStyle !== undefined) {
+        const rawNoticeStyle =
+          patch.notice_style !== undefined ? patch.notice_style : patch.noticeStyle;
+        if (
+          rawNoticeStyle === null ||
+          rawNoticeStyle === undefined ||
+          String(rawNoticeStyle).trim() === ''
+        ) {
+          noticeStyle = 'INFO';
+        } else {
+          const normalizedStyle = String(rawNoticeStyle).trim().toUpperCase();
+          if (!VALID_NOTICE_STYLES.has(normalizedStyle)) {
+            throw createRepoError(
+              'VALIDATION_ERROR',
+              `notice_style inválido: "${rawNoticeStyle}". Esperado INFO, HIGHLIGHT ou WARNING.`,
+              400,
+              { noticeStyle: rawNoticeStyle }
+            );
+          }
+          noticeStyle = normalizedStyle;
+        }
+      }
+
       try {
         db.prepare(
           `UPDATE storefront_configs SET
@@ -434,9 +550,14 @@ class StorefrontRepository {
             color_accent = ?,
             pix_key = ?,
             pix_key_type = ?,
+            pix_holder_name = ?,
             max_credit_installments = ?,
             manual_closed_override = ?,
             manual_closed_reason = ?,
+            notice_enabled = ?,
+            notice_title = ?,
+            notice_message = ?,
+            notice_style = ?,
             updated_at = CURRENT_TIMESTAMP
           WHERE partner_id = ?`
         ).run(
@@ -456,9 +577,14 @@ class StorefrontRepository {
           colorAccent,
           pixKey,
           pixKeyType,
+          pixHolderName,
           maxCreditInstallments,
           manualClosedOverride,
           manualClosedReason,
+          noticeEnabled,
+          noticeTitle,
+          noticeMessage,
+          noticeStyle,
           partnerId
         );
       } catch (err) {

@@ -10,7 +10,8 @@ const { parseSessionKey } = require('../../messaging/SessionManager');
  *   partnerRepository: import('../../storage/repositories/PartnerRepository').PartnerRepository,
  *   pauseController: import('../../messaging/PauseController').PauseController,
  *   sessionManager: import('../../messaging/SessionManager').SessionManager,
- *   webhookDispatcher?: import('../events/WebhookDispatcher').WebhookDispatcher
+ *   webhookDispatcher?: import('../events/WebhookDispatcher').WebhookDispatcher,
+ *   sseManager?: import('../events/SseManager').SseManager
  * }} deps
  */
 function createConversationRoutes(deps) {
@@ -20,7 +21,16 @@ function createConversationRoutes(deps) {
     pauseController,
     sessionManager,
     webhookDispatcher,
+    sseManager,
   } = deps;
+
+  const emitSse = (eventType, partnerId, payload) => {
+    try {
+      sseManager?.broadcast({ eventType, partnerId, payload });
+    } catch {
+      // Ignore realtime broadcast errors
+    }
+  };
 
   return [
     {
@@ -169,6 +179,12 @@ function createConversationRoutes(deps) {
           channel: conv.channel,
           recipientId: conv.external_chat_id,
           payload: { type: 'text', text },
+        });
+
+        emitSse('conversation.message_created', params.partnerId, {
+          conversationId: conv.id,
+          direction: 'OUTBOUND',
+          role: 'operator',
         });
 
         return sendOk({ message: msg, outbox }, 201);

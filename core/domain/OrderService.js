@@ -612,6 +612,10 @@ class OrderService {
           hasPixPayment && storefrontConfig?.pix_key_type
             ? storefrontConfig.pix_key_type
             : null,
+        pixHolderName:
+          hasPixPayment && storefrontConfig?.pix_key && storefrontConfig?.pix_holder_name
+            ? storefrontConfig.pix_holder_name
+            : null,
         afterHoursWarning: afterHoursFlag ? storeHours.warningText : null,
       };
 

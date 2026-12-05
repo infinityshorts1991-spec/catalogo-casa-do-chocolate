@@ -174,9 +174,11 @@ class GatewayServer {
         catalogService: deps.catalogService,
         llmRouter: deps.llmRouter,
         personaCompilerService: deps.personaCompilerService,
+        sseManager: this.sseManager,
       }),
       ...createFeatureRoutes({
         partnerRepository: deps.partnerRepository,
+        sseManager: this.sseManager,
       }),
       ...(storefrontService && storefrontRepository
         ? createStorefrontRoutes({
@@ -184,6 +186,7 @@ class GatewayServer {
             storefrontRepository,
             partnerRepository: deps.partnerRepository,
             mediaStorageService,
+            sseManager: this.sseManager,
           })
         : []),
       ...createCatalogRoutes({
@@ -191,6 +194,7 @@ class GatewayServer {
         queueRepository: deps.queueRepository,
         mediaStorageService,
         storefrontService,
+        sseManager: this.sseManager,
       }),
       ...createBookingRoutes({
         bookingService: deps.bookingService,
@@ -208,6 +212,7 @@ class GatewayServer {
       ...createChannelRoutes({
         sessionManager: deps.sessionManager,
         authMiddleware: this.authMiddleware,
+        sseManager: this.sseManager,
       }),
       ...createConversationRoutes({
         conversationRepository: deps.conversationRepository,
@@ -215,6 +220,7 @@ class GatewayServer {
         pauseController: deps.pauseController,
         sessionManager: deps.sessionManager,
         webhookDispatcher: this.webhookDispatcher,
+        sseManager: this.sseManager,
       }),
       ...createWebhookRoutes({
         sseManager: this.sseManager,

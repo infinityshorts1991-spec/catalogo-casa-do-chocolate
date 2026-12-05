@@ -309,6 +309,35 @@ class StorefrontService {
       }
     }
 
+    if (normalizedPatch.noticeEnabled !== undefined || normalizedPatch.notice_enabled !== undefined) {
+      normalizedPatch.noticeEnabled =
+        normalizedPatch.noticeEnabled !== undefined
+          ? normalizedPatch.noticeEnabled
+          : normalizedPatch.notice_enabled;
+      delete normalizedPatch.notice_enabled;
+    }
+    if (normalizedPatch.noticeTitle !== undefined || normalizedPatch.notice_title !== undefined) {
+      normalizedPatch.noticeTitle =
+        normalizedPatch.noticeTitle !== undefined
+          ? normalizedPatch.noticeTitle
+          : normalizedPatch.notice_title;
+      delete normalizedPatch.notice_title;
+    }
+    if (normalizedPatch.noticeMessage !== undefined || normalizedPatch.notice_message !== undefined) {
+      normalizedPatch.noticeMessage =
+        normalizedPatch.noticeMessage !== undefined
+          ? normalizedPatch.noticeMessage
+          : normalizedPatch.notice_message;
+      delete normalizedPatch.notice_message;
+    }
+    if (normalizedPatch.noticeStyle !== undefined || normalizedPatch.notice_style !== undefined) {
+      normalizedPatch.noticeStyle =
+        normalizedPatch.noticeStyle !== undefined
+          ? normalizedPatch.noticeStyle
+          : normalizedPatch.notice_style;
+      delete normalizedPatch.notice_style;
+    }
+
     try {
       this.storefrontRepository.upsertConfig(partnerId, normalizedPatch);
     } catch (err) {
@@ -465,6 +494,10 @@ class StorefrontService {
       },
       publicUrl: this.buildPublicUrl(config.slug),
       storeHours,
+      noticeEnabled: Number(config.notice_enabled) === 1,
+      noticeTitle: config.notice_title || null,
+      noticeMessage: config.notice_message || null,
+      noticeStyle: config.notice_style || 'INFO',
     };
   }
 

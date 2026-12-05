@@ -97,7 +97,8 @@ function parseSoldOutFlag(body) {
  *   catalogService: import('../../domain/CatalogService').CatalogService,
  *   queueRepository?: import('../../storage/repositories/QueueRepository').QueueRepository,
  *   mediaStorageService?: import('../MediaStorageService').MediaStorageService | null,
- *   storefrontService?: import('../../domain/StorefrontService').StorefrontService | null
+ *   storefrontService?: import('../../domain/StorefrontService').StorefrontService | null,
+ *   sseManager?: import('../events/SseManager').SseManager
  * }} deps
  */
 function createCatalogRoutes(deps) {
@@ -106,7 +107,16 @@ function createCatalogRoutes(deps) {
     queueRepository,
     mediaStorageService,
     storefrontService,
+    sseManager,
   } = deps;
+
+  const emitSse = (eventType, partnerId, payload) => {
+    try {
+      sseManager?.broadcast({ eventType, partnerId, payload });
+    } catch {
+      // Ignore realtime broadcast errors
+    }
+  };
 
   return [
     {
@@ -156,6 +166,10 @@ function createCatalogRoutes(deps) {
         if (storefrontService) {
           storefrontService.invalidatePartnerCache(params.partnerId);
         }
+        emitSse('catalog.updated', params.partnerId, {
+          action: 'created',
+          itemId: created.id,
+        });
 
         return sendOk(toCatalogDto(created), 201);
       },
@@ -180,6 +194,11 @@ function createCatalogRoutes(deps) {
         if (storefrontService) {
           storefrontService.invalidatePartnerCache(params.partnerId);
         }
+        emitSse('catalog.updated', params.partnerId, {
+          action: 'sold_out_updated',
+          itemId: updated.id,
+          isSoldOut: Boolean(updated.is_sold_out),
+        });
         return sendOk(toCatalogDto(updated));
       },
     },
@@ -207,6 +226,10 @@ function createCatalogRoutes(deps) {
         if (storefrontService) {
           storefrontService.invalidatePartnerCache(params.partnerId);
         }
+        emitSse('catalog.updated', params.partnerId, {
+          action: 'updated',
+          itemId: updated.id,
+        });
 
         return sendOk(toCatalogDto(updated));
       },
@@ -222,6 +245,10 @@ function createCatalogRoutes(deps) {
         if (storefrontService) {
           storefrontService.invalidatePartnerCache(params.partnerId);
         }
+        emitSse('catalog.updated', params.partnerId, {
+          action: 'deleted',
+          itemId: deactivated.id,
+        });
         return sendOk(toCatalogDto(deactivated));
       },
     },

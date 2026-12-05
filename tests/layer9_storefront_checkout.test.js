@@ -279,16 +279,20 @@ describe('Layer 9 — Storefront, Checkout Transacional, Pagamentos Híbridos & 
         )
         .run('ord-legacy-1', 'prt-legacy-a', 'Cliente Antigo', '[]', 1500, 'CONFIRMED');
 
-      // Apply Migration 005 via dbManager.migrate()
+      // Apply Migrations 005, 006 & 007 via dbManager.migrate()
       const res = dbManager.migrate();
-      assert.deepEqual(res.applied, [5]);
-      assert.equal(res.currentVersion, 5);
+      assert.deepEqual(res.applied, [5, 6, 7]);
+      assert.equal(res.currentVersion, 7);
 
-      // Idempotency: re-running migrate() and migration 005.up(rawDb) must be a clean no-op
+      // Idempotency: re-running migrate() and migration 005/006/007.up(rawDb) must be a clean no-op
       const rerun = dbManager.migrate();
       assert.deepEqual(rerun.applied, []);
       const mod005 = allMigrations.find((m) => m.version === 5);
       mod005.up(rawDb);
+      const mod006 = allMigrations.find((m) => m.version === 6);
+      mod006.up(rawDb);
+      const mod007 = allMigrations.find((m) => m.version === 7);
+      mod007.up(rawDb);
 
       // Verify backfill on storefront_configs (published = 0, unique slugs)
       const cfgA = rawDb
@@ -474,6 +478,7 @@ describe('Layer 9 — Storefront, Checkout Transacional, Pagamentos Híbridos & 
           slug: 'loja-blindada',
           pixKey: 'chave-pix-ultra-secreta-999',
           pixKeyType: 'EVP',
+          pixHolderName: 'Titular Secreto LTDA',
         },
         authHeaders
       );
@@ -509,6 +514,9 @@ describe('Layer 9 — Storefront, Checkout Transacional, Pagamentos Híbridos & 
         'ownerJid',
         'pix_key',
         'pixKey',
+        'pix_holder_name',
+        'pixHolderName',
+        'Titular Secreto LTDA',
         'stock_quantity',
         'stockQuantity',
         'track_stock',
@@ -1211,6 +1219,74 @@ describe('Layer 9 — Storefront, Checkout Transacional, Pagamentos Híbridos & 
         record: pixOk.json.data.order,
       });
       assert.ok(pixReceipt.includes('Chave Pix da loja: 12345678000199 (CNPJ)'));
+      assert.equal(pixReceipt.includes('Favorecido / Titular Pix:'), false);
+      assert.equal(pixOk.json.data.order.checkout_metadata.pixHolderName, null);
+
+      // Update config with optional pixHolderName (trimmed) -> snapshot + receipt + PDF
+      const holderUpdate = await fx.api(
+        'PUT',
+        `/api/v1/partners/${partner.id}/storefront/config`,
+        { pixHolderName: '  Loja Parcelada Comércio Ltda  ' },
+        authHeaders
+      );
+      assert.equal(holderUpdate.status, 200);
+      assert.equal(holderUpdate.json.data.pix_holder_name, 'Loja Parcelada Comércio Ltda');
+
+      const pixWithHolder = await fx.api(
+        'POST',
+        `/api/v1/partners/${partner.id}/orders`,
+        {
+          items: [{ itemId, qty: 1 }],
+          clientName: 'Marina',
+          deliveryType: 'PICKUP',
+          paymentSplits: [{ method: 'PIX', amount_cents: 10000 }],
+          strictCheckout: true,
+          confirmed: true,
+        },
+        authHeaders
+      );
+      assert.equal(pixWithHolder.status, 201);
+      const pixHolderOrder = pixWithHolder.json.data.order;
+      assert.equal(
+        pixHolderOrder.checkout_metadata.pixHolderName,
+        'Loja Parcelada Comércio Ltda'
+      );
+      const pixHolderReceipt = formatDeterministicReceipt({
+        type: 'order',
+        record: pixHolderOrder,
+      });
+      assert.ok(
+        pixHolderReceipt.includes(
+          'Chave Pix da loja: 12345678000199 (CNPJ)\nFavorecido / Titular Pix: Loja Parcelada Comércio Ltda'
+        )
+      );
+
+      const { PdfService } = require('../core/domain/PdfService');
+      const pdfService = new PdfService();
+      const pdfOut = pdfService.buildReceiptPdf({
+        kind: 'order',
+        partnerName: 'Loja Parcelada',
+        record: pixHolderOrder,
+      });
+      assert.ok(
+        pdfOut.content.includes(
+          'Chave Pix da loja: 12345678000199 (CNPJ)\nFavorecido / Titular Pix: Loja Parcelada Comércio Ltda'
+        )
+      );
+      assert.ok(
+        pdfOut.buffer.toString('latin1').includes('Favorecido / Titular Pix: Loja Parcelada Comercio Ltda')
+      );
+
+      // Clearing pixHolderName with whitespace persists null without breaking pix_key
+      const holderClear = await fx.api(
+        'PUT',
+        `/api/v1/partners/${partner.id}/storefront/config`,
+        { pixHolderName: '   ' },
+        authHeaders
+      );
+      assert.equal(holderClear.status, 200);
+      assert.equal(holderClear.json.data.pix_holder_name, null);
+      assert.equal(holderClear.json.data.pix_key, '12345678000199');
     } finally {
       await fx.cleanup();
     }
@@ -2043,6 +2119,147 @@ describe('Layer 9 — Storefront, Checkout Transacional, Pagamentos Híbridos & 
       const pubOverride = await fx.api('GET', '/api/v1/public/store/loja-wa-auto/config');
       assert.equal(pubOverride.status, 200);
       assert.equal(pubOverride.json.data.whatsapp, '5521988889999');
+    } finally {
+      await fx.cleanup();
+    }
+  });
+
+  test('17. Quadro de Aviso editável na Vitrine (persistência, DTO público, blindagem XSS, estilo inválido 400 e desativação)', async () => {
+    const fx = await createWalBootstrap();
+    try {
+      const { partner, authHeaders } = await fx.registerPartner(
+        'aviso-vitrine@autonmax.test',
+        'Ateliê dos Avisos'
+      );
+
+      // 1. Salvar quadro de aviso completo via PUT /storefront/config
+      const putRes = await fx.api(
+        'PUT',
+        `/api/v1/partners/${partner.id}/storefront/config`,
+        {
+          published: 1,
+          slug: 'atelie-avisos',
+          pixKey: 'segredo-pix-aviso-123',
+          pixKeyType: 'EVP',
+          pixHolderName: 'Titular Aviso LTDA',
+          noticeEnabled: true,
+          noticeTitle: 'Aviso de Natal\nEspecial',
+          noticeMessage: 'Linha 1: Pedidos até 22/12!\nLinha 2: Retirada até 18h.',
+          noticeStyle: 'HIGHLIGHT',
+        },
+        authHeaders
+      );
+      assert.equal(putRes.status, 200);
+
+      // Confirmar persistência em GET /storefront/config (painel privado)
+      const getCfg = await fx.api(
+        'GET',
+        `/api/v1/partners/${partner.id}/storefront/config`,
+        null,
+        authHeaders
+      );
+      assert.equal(getCfg.status, 200);
+      assert.equal(getCfg.json.data.notice_enabled, 1);
+      assert.equal(getCfg.json.data.notice_title, 'Aviso de Natal Especial');
+      assert.equal(
+        getCfg.json.data.notice_message,
+        'Linha 1: Pedidos até 22/12!\nLinha 2: Retirada até 18h.'
+      );
+      assert.equal(getCfg.json.data.notice_style, 'HIGHLIGHT');
+
+      // 2. Confirmar DTO público e zero vazamento de dados Pix no config público e SSR
+      const pubCfg = await fx.api('GET', '/api/v1/public/store/atelie-avisos/config');
+      assert.equal(pubCfg.status, 200);
+      assert.equal(pubCfg.json.data.noticeEnabled, true);
+      assert.equal(pubCfg.json.data.noticeTitle, 'Aviso de Natal Especial');
+      assert.equal(
+        pubCfg.json.data.noticeMessage,
+        'Linha 1: Pedidos até 22/12!\nLinha 2: Retirada até 18h.'
+      );
+      assert.equal(pubCfg.json.data.noticeStyle, 'HIGHLIGHT');
+
+      const pubHtml = await fx.api('GET', '/loja/atelie-avisos');
+      assert.equal(pubHtml.status, 200);
+      assert.ok(pubHtml.text.includes('id="customNoticeBanner"'));
+
+      const bootMatch = pubHtml.text.match(
+        /<script>window\.__STOREFRONT_BOOT__\s*=\s*([\s\S]*?);<\/script>/
+      );
+      assert.ok(bootMatch, 'SSR HTML must inject window.__STOREFRONT_BOOT__');
+      const bootData = JSON.parse(bootMatch[1]);
+      assert.equal(bootData.noticeEnabled, true);
+      assert.equal(bootData.noticeTitle, 'Aviso de Natal Especial');
+      assert.equal(
+        bootData.noticeMessage,
+        'Linha 1: Pedidos até 22/12!\nLinha 2: Retirada até 18h.'
+      );
+      assert.equal(bootData.noticeStyle, 'HIGHLIGHT');
+
+      for (const forbidden of [
+        'segredo-pix-aviso-123',
+        'Titular Aviso LTDA',
+        'pix_key',
+        'pixKey',
+        'pix_key_type',
+        'pixKeyType',
+        'pix_holder_name',
+        'pixHolderName',
+      ]) {
+        assert.equal(pubCfg.text.includes(forbidden), false, `Public config leaked ${forbidden}`);
+        assert.equal(pubHtml.text.includes(forbidden), false, `Public HTML leaked ${forbidden}`);
+      }
+
+      // 3. noticeStyle inválido -> 400 VALIDATION_ERROR
+      const badStyleRes = await fx.api(
+        'PUT',
+        `/api/v1/partners/${partner.id}/storefront/config`,
+        { noticeStyle: 'INVALID_STYLE' },
+        authHeaders
+      );
+      assert.equal(badStyleRes.status, 400);
+      assert.equal(badStyleRes.json.error.code, 'VALIDATION_ERROR');
+
+      // 4. Payload XSS em noticeTitle e noticeMessage neutralizado no boot SSR
+      const xssPayload = '<img src=x onerror=alert(1)>';
+      const xssRes = await fx.api(
+        'PUT',
+        `/api/v1/partners/${partner.id}/storefront/config`,
+        {
+          noticeEnabled: true,
+          noticeTitle: `Promo ${xssPayload}`,
+          noticeMessage: `Detalhes ${xssPayload}`,
+          noticeStyle: 'WARNING',
+        },
+        authHeaders
+      );
+      assert.equal(xssRes.status, 200);
+
+      const xssHtml = await fx.api('GET', '/loja/atelie-avisos');
+      assert.equal(xssHtml.status, 200);
+      assert.equal(xssHtml.text.includes(xssPayload), false, 'Raw XSS payload must not appear in SSR HTML');
+      assert.ok(xssHtml.text.includes('\\u003cimg src=x onerror=alert(1)\\u003e'));
+
+      // 5. Desativar noticeEnabled: false persiste corretamente false / 0
+      const disableRes = await fx.api(
+        'PUT',
+        `/api/v1/partners/${partner.id}/storefront/config`,
+        { noticeEnabled: false },
+        authHeaders
+      );
+      assert.equal(disableRes.status, 200);
+
+      const cfgAfterDisable = await fx.api(
+        'GET',
+        `/api/v1/partners/${partner.id}/storefront/config`,
+        null,
+        authHeaders
+      );
+      assert.equal(cfgAfterDisable.status, 200);
+      assert.equal(cfgAfterDisable.json.data.notice_enabled, 0);
+
+      const pubAfterDisable = await fx.api('GET', '/api/v1/public/store/atelie-avisos/config');
+      assert.equal(pubAfterDisable.status, 200);
+      assert.equal(pubAfterDisable.json.data.noticeEnabled, false);
     } finally {
       await fx.cleanup();
     }

@@ -11,13 +11,28 @@ const { PersonaCompilerService } = require('../../ai/PersonaCompilerService');
  *   catalogRepository?: import('../../storage/repositories/CatalogRepository').CatalogRepository,
  *   catalogService?: import('../../domain/CatalogService').CatalogService,
  *   llmRouter?: import('../../ai/LlmRouter').LlmRouter,
- *   personaCompilerService?: PersonaCompilerService
+ *   personaCompilerService?: PersonaCompilerService,
+ *   sseManager?: import('../events/SseManager').SseManager
  * }} deps
  */
 function createPartnerRoutes(deps) {
-  const { partnerRepository, catalogRepository, catalogService, llmRouter } = deps;
+  const {
+    partnerRepository,
+    catalogRepository,
+    catalogService,
+    llmRouter,
+    sseManager,
+  } = deps;
   const personaCompiler =
     deps.personaCompilerService || new PersonaCompilerService({ llmRouter });
+
+  const emitSse = (eventType, partnerId, payload) => {
+    try {
+      sseManager?.broadcast({ eventType, partnerId, payload });
+    } catch {
+      // Ignore realtime broadcast errors
+    }
+  };
 
   function toPartnerConfigDto(partner) {
     return {
@@ -94,6 +109,9 @@ function createPartnerRoutes(deps) {
         }
 
         const updated = partnerRepository.update(params.partnerId, patch);
+        emitSse('partner.updated', params.partnerId, {
+          action: 'config_updated',
+        });
         return sendOk(toPartnerConfigDto(updated));
       },
     },

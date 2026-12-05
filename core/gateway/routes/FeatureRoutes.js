@@ -35,11 +35,20 @@ function ensureFeatureEnabled(partnerRepository, partnerId, featureName, sendErr
 /**
  * Registers Painel de Chaves / Feature Flags routes (`GET/PUT /api/v1/partners/:partnerId/features`).
  * @param {{
- *   partnerRepository: import('../../storage/repositories/PartnerRepository').PartnerRepository
+ *   partnerRepository: import('../../storage/repositories/PartnerRepository').PartnerRepository,
+ *   sseManager?: import('../events/SseManager').SseManager
  * }} deps
  */
 function createFeatureRoutes(deps) {
-  const { partnerRepository } = deps;
+  const { partnerRepository, sseManager } = deps;
+
+  const emitSse = (eventType, partnerId, payload) => {
+    try {
+      sseManager?.broadcast({ eventType, partnerId, payload });
+    } catch {
+      // Ignore realtime broadcast errors
+    }
+  };
 
   return [
     {
@@ -78,6 +87,9 @@ function createFeatureRoutes(deps) {
 
         const updated = partnerRepository.update(params.partnerId, {
           featureFlags: merged,
+        });
+        emitSse('partner.updated', params.partnerId, {
+          action: 'features_updated',
         });
         return sendOk(updated.feature_flags);
       },

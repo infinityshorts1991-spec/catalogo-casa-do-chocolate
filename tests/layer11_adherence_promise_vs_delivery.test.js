@@ -171,7 +171,7 @@ test('Layer 11 (Dim A): Migration 005 schema, indexes, constraints, backfills & 
       'partner_id', 'slug', 'published', 'title', 'subtitle', 'hero_text',
       'footer_text', 'store_emoji', 'whatsapp_override', 'phone', 'contact_info',
       'cover_url', 'logo_url', 'color_primary', 'color_accent', 'pix_key',
-      'pix_key_type', 'max_credit_installments', 'manual_closed_override',
+      'pix_key_type', 'pix_holder_name', 'max_credit_installments', 'manual_closed_override',
       'manual_closed_reason', 'created_at', 'updated_at',
     ]) {
       assert.ok(sfConfigCols.has(col), `Missing storefront_configs.${col}`);

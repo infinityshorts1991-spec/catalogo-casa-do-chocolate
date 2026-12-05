@@ -181,6 +181,43 @@
     }
   }
 
+  const NOTICE_STYLE_CLASSES = Object.freeze({
+    INFO: 'is-info',
+    HIGHLIGHT: 'is-highlight',
+    WARNING: 'is-warning',
+  });
+
+  function renderCustomNotice() {
+    const banner = $('#customNoticeBanner');
+    if (!banner) return;
+
+    const cfg = state.config || {};
+    const enabled = Boolean(cfg.noticeEnabled);
+    const title = String(cfg.noticeTitle || '').trim();
+    const message = String(cfg.noticeMessage || '').trim();
+
+    if (!enabled || (!title && !message)) {
+      banner.hidden = true;
+      banner.className = 'custom-notice-banner';
+      banner.innerHTML = '';
+      return;
+    }
+
+    const rawStyle = String(cfg.noticeStyle || 'INFO').trim().toUpperCase();
+    const styleClass = NOTICE_STYLE_CLASSES[rawStyle] || 'is-info';
+    const parts = [];
+    if (title) {
+      parts.push(`<span class="custom-notice-title">${esc(title)}</span>`);
+    }
+    if (message) {
+      parts.push(`<span class="custom-notice-message">${esc(message)}</span>`);
+    }
+
+    banner.hidden = false;
+    banner.className = `custom-notice-banner ${styleClass}`;
+    banner.innerHTML = parts.join('');
+  }
+
   function applyBranding() {
     const cfg = state.config || {};
     const primaryHex = safeHexColor(cfg.colorPrimary);
@@ -242,6 +279,7 @@
     }
 
     renderStoreHoursStatus();
+    renderCustomNotice();
   }
 
   function renderTypeFilterBar() {

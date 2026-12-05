@@ -147,7 +147,8 @@ class SessionManager {
    *   partnerRepository?: PartnerRepository,
    *   customerRepository?: CustomerRepository,
    *   conversationRepository?: ConversationRepository,
-   *   queueRepository?: QueueRepository
+   *   queueRepository?: QueueRepository,
+   *   onRealtimeEvent?: (event: { eventType: string, partnerId: string | null, payload: Record<string, unknown> }) => void
    * }} deps
    */
   constructor(deps = {}) {
@@ -191,6 +192,8 @@ class SessionManager {
       });
     this.agentEngine = deps.agentEngine || null;
     this.logger = deps.logger || null;
+    this.onRealtimeEvent =
+      typeof deps.onRealtimeEvent === 'function' ? deps.onRealtimeEvent : null;
 
     /** @type {Map<string, { sessionKey: string, partnerId: string, lineId: string, authDir: string, sanitizedKey: string }>} */
     this._sessions = new Map();
@@ -217,6 +220,23 @@ class SessionManager {
     }
 
     fs.mkdirSync(this.sessionsDir, { recursive: true });
+  }
+
+  /**
+   * Emits a realtime UI event safely without interrupting messaging pipelines.
+   * @private
+   */
+  _emitRealtime(eventType, partnerId, payload = {}) {
+    if (!this.onRealtimeEvent) return;
+    try {
+      this.onRealtimeEvent({
+        eventType,
+        partnerId: partnerId ? String(partnerId) : null,
+        payload,
+      });
+    } catch {
+      // Never allow realtime broadcast failures to interrupt inbound pipeline
+    }
   }
 
   /**
@@ -560,6 +580,11 @@ class SessionManager {
             role: 'customer',
             text: pauseText,
           });
+          this._emitRealtime('conversation.message_created', partnerId, {
+            conversationId: conversation.id,
+            direction: 'INBOUND',
+            paused: true,
+          });
         }
         if (eventKey) {
           this.queueRepository.markEventProcessed(eventKey, sessionKey);
@@ -693,6 +718,11 @@ class SessionManager {
           role: 'customer',
           text: batch.text,
         });
+        this._emitRealtime('conversation.message_created', batch.partnerId, {
+          conversationId,
+          direction: 'INBOUND',
+          paused: true,
+        });
       }
       for (const ek of uniqueEventKeys) {
         this.queueRepository.markEventProcessed(ek, sessionKey);
@@ -736,6 +766,11 @@ class SessionManager {
             conversationId,
             role: 'customer',
             text: batch.text,
+          });
+          this._emitRealtime('conversation.message_created', batch.partnerId, {
+            conversationId,
+            direction: 'INBOUND',
+            paused: true,
           });
         }
         for (const ek of uniqueEventKeys) {
@@ -809,6 +844,12 @@ class SessionManager {
             humanRequested: true,
           });
           pausedNow = true;
+          this._emitRealtime('conversation.pause_changed', batch.partnerId, {
+            conversationId,
+            paused: true,
+            humanRequested: true,
+            reason: handoffReason,
+          });
           const logFn =
             typeof this.logger?.info === 'function'
               ? this.logger.info.bind(this.logger)

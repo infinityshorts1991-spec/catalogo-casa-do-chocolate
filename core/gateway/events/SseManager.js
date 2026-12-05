@@ -96,21 +96,18 @@ class SseManager {
    * @param {{ eventId?: string, eventType: string, partnerId?: string | null, timestamp?: string, payload: Record<string, unknown> }} event
    */
   broadcast(event) {
+    const partnerId = event?.partnerId ? String(event.partnerId) : null;
     const envelope = {
       eventId: event.eventId || `evt_${crypto.randomUUID()}`,
       eventType: event.eventType,
-      partnerId: event.partnerId ?? null,
+      partnerId,
       timestamp: event.timestamp || new Date().toISOString(),
       payload: event.payload || {},
     };
     const frame = `event: ${envelope.eventType}\ndata: ${JSON.stringify(envelope)}\n\n`;
 
     for (const client of Array.from(this._clients)) {
-      if (
-        client.partnerId &&
-        envelope.partnerId &&
-        client.partnerId !== envelope.partnerId
-      ) {
+      if (client.partnerId && (!partnerId || client.partnerId !== partnerId)) {
         continue;
       }
       try {
@@ -118,6 +115,9 @@ class SseManager {
       } catch {
         this._clients.delete(client);
       }
+    }
+    if (this._clients.size === 0) {
+      this._stopHeartbeat();
     }
   }
 

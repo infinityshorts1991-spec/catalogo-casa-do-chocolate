@@ -180,6 +180,17 @@ async function createE2EFixture(options = {}) {
     authRepository,
   });
   const sseManager = new SseManager({ heartbeatMs: 0 });
+  const emitRealtime = (evt) => {
+    try {
+      if (evt && evt.eventType) {
+        sseManager.broadcast(evt);
+      }
+    } catch {
+      // Ignore realtime broadcast errors in fixture
+    }
+  };
+  agentEngine.onRealtimeEvent = emitRealtime;
+  sessionManager.onRealtimeEvent = emitRealtime;
   const webhookCalls = [];
   const webhookDispatcher = new WebhookDispatcher({
     signingSecret: webhookSecret,
@@ -224,6 +235,7 @@ async function createE2EFixture(options = {}) {
     lifecycle,
     dbManager,
     partnerRepository,
+    customerRepository,
     conversationRepository,
     pauseController,
     sessionManager,
@@ -231,6 +243,7 @@ async function createE2EFixture(options = {}) {
     baileysAdapter,
     mockSock,
     sentSockets,
+    sseManager,
     webhookCalls,
     async cleanup() {
       await lifecycle.shutdown('test-cleanup');
@@ -2242,6 +2255,413 @@ describe('Layer 5 — Gateway REST, Eventos/Webhooks & Boot E2E', () => {
       assert.equal(convOff.human_requested, 0);
     } finally {
       await fx3.cleanup();
+    }
+  });
+
+  test('13. Realtime SSE (/api/v1/events/stream): autenticação Bearer, isolamento multi-tenant estrito, emissão REST + IA + Auto-Pause e shutdown limpo', async () => {
+    function openSseClient(url, headers = {}) {
+      const controller = new AbortController();
+      const events = [];
+      let buffer = '';
+      let streamEnded = false;
+      const waiters = [];
+
+      const notify = () => {
+        for (let i = waiters.length - 1; i >= 0; i -= 1) {
+          waiters[i]();
+        }
+      };
+
+      const readyPromise = fetch(url, { headers, signal: controller.signal }).then((res) => {
+        if (!res.ok || !res.body) {
+          return { status: res.status, headers: res.headers };
+        }
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        (async () => {
+          try {
+            while (true) {
+              const { value, done } = await reader.read();
+              if (done) {
+                streamEnded = true;
+                notify();
+                break;
+              }
+              buffer += decoder.decode(value, { stream: true });
+              const chunks = buffer.split('\n\n');
+              buffer = chunks.pop() || '';
+              for (const rawBlock of chunks) {
+                const lines = rawBlock.split(/\r?\n/);
+                let eventName = 'message';
+                const dataLines = [];
+                for (const line of lines) {
+                  if (line.startsWith(':')) continue;
+                  if (line.startsWith('event:')) {
+                    eventName = line.slice(6).trim();
+                  } else if (line.startsWith('data:')) {
+                    dataLines.push(line.slice(5).trim());
+                  }
+                }
+                if (dataLines.length > 0) {
+                  const rawData = dataLines.join('\n');
+                  let parsedData = rawData;
+                  try {
+                    parsedData = JSON.parse(rawData);
+                  } catch {
+                    // keep string
+                  }
+                  events.push({ eventName, data: parsedData });
+                  notify();
+                }
+              }
+            }
+          } catch {
+            streamEnded = true;
+            notify();
+          }
+        })();
+        return { status: res.status, headers: res.headers };
+      });
+
+      function waitForEvent(predicate, timeoutMs = 2000) {
+        const existing = events.find(predicate);
+        if (existing) return Promise.resolve(existing);
+        return new Promise((resolve, reject) => {
+          const timer = setTimeout(() => {
+            const idx = waiters.indexOf(check);
+            if (idx !== -1) waiters.splice(idx, 1);
+            reject(
+              new Error(
+                `Timed out waiting for SSE event. Received: ${events.map((e) => e.eventName).join(', ')}`
+              )
+            );
+          }, timeoutMs);
+          if (typeof timer.unref === 'function') timer.unref();
+
+          function check() {
+            const match = events.find(predicate);
+            if (match) {
+              clearTimeout(timer);
+              const idx = waiters.indexOf(check);
+              if (idx !== -1) waiters.splice(idx, 1);
+              resolve(match);
+            }
+          }
+          waiters.push(check);
+        });
+      }
+
+      function waitForEnd(timeoutMs = 2000) {
+        if (streamEnded) return Promise.resolve(true);
+        return new Promise((resolve, reject) => {
+          const timer = setTimeout(() => {
+            const idx = waiters.indexOf(check);
+            if (idx !== -1) waiters.splice(idx, 1);
+            reject(new Error('Timed out waiting for SSE stream end'));
+          }, timeoutMs);
+          if (typeof timer.unref === 'function') timer.unref();
+
+          function check() {
+            if (streamEnded) {
+              clearTimeout(timer);
+              const idx = waiters.indexOf(check);
+              if (idx !== -1) waiters.splice(idx, 1);
+              resolve(true);
+            }
+          }
+          waiters.push(check);
+        });
+      }
+
+      return {
+        readyPromise,
+        events,
+        waitForEvent,
+        waitForEnd,
+        close() {
+          controller.abort();
+        },
+      };
+    }
+
+    let llmStep = 0;
+    const fx = await createE2EFixture({
+      llmRouter: {
+        circuitBreaker: {},
+        async generate() {
+          llmStep += 1;
+          if (llmStep === 1) {
+            return {
+              ok: true,
+              status: 'SUCCESS',
+              providerUsed: 'mock',
+              model: 'm1',
+              text: '',
+              toolCalls: [
+                {
+                  id: 'call_sse_order',
+                  name: 'create_order',
+                  arguments: {
+                    items: [{ item_id: 'prd-sse-1', qty: 1 }],
+                    client_name: 'Lucas SSE',
+                    delivery_type: 'PICKUP',
+                    payment_method: 'PIX',
+                    confirmed: true,
+                  },
+                },
+              ],
+            };
+          }
+          return {
+            ok: true,
+            status: 'SUCCESS',
+            providerUsed: 'mock',
+            model: 'm1',
+            text: 'Pedido confirmado com sucesso!',
+            toolCalls: [],
+          };
+        },
+      },
+    });
+
+    let clientA = null;
+    let clientB = null;
+    try {
+      // 1. Auth enforcement: no token or query-string ?token= -> 401
+      const noAuthRes = await fetch(`${fx.baseUrl}/api/v1/events/stream`);
+      assert.equal(noAuthRes.status, 401);
+
+      const regA = await fetch(`${fx.baseUrl}/api/v1/auth/register`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          id: 'prt-sse-a',
+          email: 'ssea@autonmax.dev',
+          password: 'Password@123',
+          displayName: 'Loja SSE A',
+        }),
+      });
+      const tokenA = (await regA.json()).data.token;
+
+      const regB = await fetch(`${fx.baseUrl}/api/v1/auth/register`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          id: 'prt-sse-b',
+          email: 'sseb@autonmax.dev',
+          password: 'Password@123',
+          displayName: 'Loja SSE B',
+        }),
+      });
+      const tokenB = (await regB.json()).data.token;
+
+      // Query-string token must NOT authenticate SSE (AuthMiddleware remains strict)
+      const queryTokenRes = await fetch(
+        `${fx.baseUrl}/api/v1/events/stream?token=${encodeURIComponent(tokenA)}`
+      );
+      assert.equal(queryTokenRes.status, 401);
+
+      // Enable webhook on Partner A to prove UI-only SSE events do NOT fire outbound HTTP webhooks
+      fx.partnerRepository.update('prt-sse-a', {
+        featureFlags: { webhooks: true, orders: true, bookings: true, softPause: true },
+      });
+      fx.partnerRepository.upsertIntegration({
+        partnerId: 'prt-sse-a',
+        provider: 'webhook',
+        credentials: { targetUrl: 'https://hooks.autonmax.test/events', events: ['*'] },
+      });
+
+      // Connect Partner A and Partner B simultaneously with Authorization: Bearer
+      clientA = openSseClient(`${fx.baseUrl}/api/v1/events/stream`, {
+        Authorization: `Bearer ${tokenA}`,
+      });
+      clientB = openSseClient(`${fx.baseUrl}/api/v1/events/stream`, {
+        Authorization: `Bearer ${tokenB}`,
+      });
+
+      const [resA, resB] = await Promise.all([clientA.readyPromise, clientB.readyPromise]);
+      assert.equal(resA.status, 200);
+      assert.match(resA.headers.get('content-type') || '', /text\/event-stream/i);
+      assert.equal(resB.status, 200);
+
+      const connA = await clientA.waitForEvent((e) => e.eventName === 'connected');
+      const connB = await clientB.waitForEvent((e) => e.eventName === 'connected');
+      assert.equal(connA.data.partnerId, 'prt-sse-a');
+      assert.equal(connB.data.partnerId, 'prt-sse-b');
+
+      // 2. Strict multi-tenant isolation: null partnerId never leaks to tenant streams
+      fx.sseManager.broadcast({
+        eventType: 'system.global_ping',
+        partnerId: null,
+        payload: { secret: 'must-not-leak' },
+      });
+
+      // 3. REST UI-only mutations emit SSE without firing outbound HTTP webhooks
+      const catRes = await fetch(`${fx.baseUrl}/api/v1/partners/prt-sse-a/catalog`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${tokenA}`,
+        },
+        body: JSON.stringify({
+          id: 'prd-sse-1',
+          type: 'PRODUCT',
+          name: 'Produto SSE',
+          priceCents: 4500,
+          trackStock: true,
+          stockQuantity: 10,
+        }),
+      });
+      assert.equal(catRes.status, 201);
+      const evtCat = await clientA.waitForEvent(
+        (e) => e.eventName === 'catalog.updated' && e.data?.payload?.action === 'created'
+      );
+      assert.equal(evtCat.data.partnerId, 'prt-sse-a');
+      assert.equal(evtCat.data.payload.itemId, 'prd-sse-1');
+
+      const cfgRes = await fetch(`${fx.baseUrl}/api/v1/partners/prt-sse-a/config`, {
+        method: 'PUT',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${tokenA}`,
+        },
+        body: JSON.stringify({ displayName: 'Loja SSE A Atualizada' }),
+      });
+      assert.equal(cfgRes.status, 200);
+      const evtPartner = await clientA.waitForEvent(
+        (e) => e.eventName === 'partner.updated' && e.data?.payload?.action === 'config_updated'
+      );
+      assert.equal(evtPartner.data.partnerId, 'prt-sse-a');
+
+      const sfRes = await fetch(`${fx.baseUrl}/api/v1/partners/prt-sse-a/storefront/config`, {
+        method: 'PUT',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${tokenA}`,
+        },
+        body: JSON.stringify({ slug: 'loja-sse-a', published: true, title: 'Vitrine SSE A' }),
+      });
+      assert.equal(sfRes.status, 200);
+      const evtSf = await clientA.waitForEvent(
+        (e) => e.eventName === 'storefront.updated' && e.data?.payload?.action === 'config_updated'
+      );
+      assert.equal(evtSf.data.partnerId, 'prt-sse-a');
+
+      const sessRes = await fetch(`${fx.baseUrl}/api/v1/channels/sessions`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${tokenA}`,
+        },
+        body: JSON.stringify({ partnerId: 'prt-sse-a', lineId: 'default' }),
+      });
+      assert.equal(sessRes.status, 201);
+      const evtCh = await clientA.waitForEvent(
+        (e) => e.eventName === 'channel.status_changed' && e.data?.payload?.action === 'connect'
+      );
+      assert.equal(evtCh.data.partnerId, 'prt-sse-a');
+
+      const cust = fx.customerRepository.upsert({
+        partnerId: 'prt-sse-a',
+        channel: 'whatsapp',
+        externalId: '5511933330001@s.whatsapp.net',
+        name: 'Lucas SSE',
+      });
+      const conv = fx.conversationRepository.upsertConversation({
+        partnerId: 'prt-sse-a',
+        customerId: cust.id,
+        channel: 'whatsapp',
+        externalChatId: '5511933330001@s.whatsapp.net',
+      });
+      const opRes = await fetch(
+        `${fx.baseUrl}/api/v1/partners/prt-sse-a/conversations/${conv.id}/operator-message`,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${tokenA}`,
+          },
+          body: JSON.stringify({ text: 'Oi Lucas, já estamos separando!' }),
+        }
+      );
+      assert.equal(opRes.status, 201);
+      const evtOpMsg = await clientA.waitForEvent(
+        (e) =>
+          e.eventName === 'conversation.message_created' &&
+          e.data?.payload?.role === 'operator'
+      );
+      assert.equal(evtOpMsg.data.payload.conversationId, conv.id);
+
+      // Confirm UI-only events never fired outbound HTTP webhooks
+      assert.equal(fx.webhookCalls.length, 0);
+
+      // 4. E2E WhatsApp -> SessionManager + AgentEngine -> AI create_order + Auto-Pause
+      fx.baileysAdapter.partnerIdResolver = () => 'prt-sse-a';
+      await fx.baileysAdapter._emitMessage({
+        eventKey: 'pme:prt-sse-a:wa_sse_1',
+        msgId: 'wa_sse_1',
+        sessionKey: 'pme:prt-sse-a',
+        partnerId: 'prt-sse-a',
+        channel: 'whatsapp',
+        chatId: '5511933330001@s.whatsapp.net',
+        senderId: '5511933330001@s.whatsapp.net',
+        pushName: 'Lucas SSE',
+        text: 'Quero 1 Produto SSE para retirada no Pix',
+      });
+
+      const evtIn = await clientA.waitForEvent(
+        (e) =>
+          e.eventName === 'conversation.message_created' &&
+          e.data?.payload?.direction === 'INBOUND'
+      );
+      assert.equal(evtIn.data.partnerId, 'prt-sse-a');
+
+      const evtOrder = await clientA.waitForEvent(
+        (e) => e.eventName === 'order.confirmed' && e.data?.payload?.source === 'agent'
+      );
+      assert.equal(evtOrder.data.partnerId, 'prt-sse-a');
+
+      const evtStock = await clientA.waitForEvent(
+        (e) =>
+          e.eventName === 'catalog.updated' &&
+          e.data?.payload?.action === 'stock_decremented'
+      );
+      assert.equal(evtStock.data.partnerId, 'prt-sse-a');
+
+      const evtOut = await clientA.waitForEvent(
+        (e) =>
+          e.eventName === 'conversation.message_created' &&
+          e.data?.payload?.direction === 'OUTBOUND' &&
+          e.data?.payload?.role === 'assistant'
+      );
+      assert.equal(evtOut.data.partnerId, 'prt-sse-a');
+
+      const evtPause = await clientA.waitForEvent(
+        (e) =>
+          e.eventName === 'conversation.pause_changed' &&
+          e.data?.payload?.paused === true &&
+          e.data?.payload?.reason === 'ORDER_CONFIRMED'
+      );
+      assert.equal(evtPause.data.partnerId, 'prt-sse-a');
+
+      // Ensure Partner B NEVER received any of Partner A's events or null-partnerId broadcasts
+      await new Promise((r) => setTimeout(r, 40));
+      assert.deepEqual(
+        clientB.events.map((e) => e.eventName),
+        ['connected'],
+        `Partner B must only receive its own connected event, got: ${JSON.stringify(clientB.events)}`
+      );
+
+      // 5. Clean shutdown with active SSE clients closes streams immediately
+      const shutdownRes = await fx.lifecycle.shutdown('sse-shutdown-test');
+      assert.equal(shutdownRes.ok, true);
+      assert.equal(fx.sseManager.clientCount(), 0);
+      await clientA.waitForEnd();
+      await clientB.waitForEnd();
+    } finally {
+      clientA?.close();
+      clientB?.close();
+      await fx.cleanup();
     }
   });
 });

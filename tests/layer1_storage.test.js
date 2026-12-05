@@ -60,13 +60,13 @@ describe('Layer 1 — Foundation, SQLite Storage & LifecycleManager', () => {
     // 1a. :memory:
     const memDb = new DatabaseManager({ dbPath: ':memory:' });
     const firstMem = memDb.init();
-    assert.deepEqual(firstMem.applied, [1, 2, 3, 4, 5]);
-    assert.equal(firstMem.currentVersion, 5);
+    assert.deepEqual(firstMem.applied, [1, 2, 3, 4, 5, 6, 7]);
+    assert.equal(firstMem.currentVersion, 7);
 
     const secondMem = memDb.migrate();
     assert.deepEqual(secondMem.applied, []);
-    assert.deepEqual(secondMem.skipped, [1, 2, 3, 4, 5]);
-    assert.equal(secondMem.currentVersion, 5);
+    assert.deepEqual(secondMem.skipped, [1, 2, 3, 4, 5, 6, 7]);
+    assert.equal(secondMem.currentVersion, 7);
 
     const partnerCols = memDb
       .getDb()
@@ -109,6 +109,15 @@ describe('Layer 1 — Foundation, SQLite Storage & LifecycleManager', () => {
       'checkout_metadata_json',
     ]) {
       assert.ok(orderCols.includes(col), `Migration 005 must add orders.${col}`);
+    }
+
+    const sfConfigCols = memDb
+      .getDb()
+      .prepare('PRAGMA table_info(storefront_configs)')
+      .all()
+      .map((c) => c.name);
+    for (const col of ['notice_enabled', 'notice_title', 'notice_message', 'notice_style']) {
+      assert.ok(sfConfigCols.includes(col), `Migration 007 must add storefront_configs.${col}`);
     }
 
     const memTables = memDb
@@ -186,7 +195,7 @@ describe('Layer 1 — Foundation, SQLite Storage & LifecycleManager', () => {
 
     try {
       const migrationRes = fileDb.init();
-      assert.deepEqual(migrationRes.applied, [1, 2, 3, 4, 5]);
+      assert.deepEqual(migrationRes.applied, [1, 2, 3, 4, 5, 6, 7]);
       assert.ok(fs.existsSync(dbPath), 'SQLite database file should be created');
 
       const pragmas = fileDb.getPragmas();
@@ -196,12 +205,14 @@ describe('Layer 1 — Foundation, SQLite Storage & LifecycleManager', () => {
       assert.equal(pragmas.busy_timeout, 5000);
 
       const applied = fileDb.getAppliedMigrations();
-      assert.equal(applied.length, 5);
+      assert.equal(applied.length, 7);
       assert.equal(applied[0].version, 1);
       assert.equal(applied[1].version, 2);
       assert.equal(applied[2].version, 3);
       assert.equal(applied[3].version, 4);
       assert.equal(applied[4].version, 5);
+      assert.equal(applied[5].version, 6);
+      assert.equal(applied[6].version, 7);
 
       const idxRow = fileDb
         .getDb()
@@ -241,7 +252,7 @@ describe('Layer 1 — Foundation, SQLite Storage & LifecycleManager', () => {
       try {
         const rerun = reopened.init();
         assert.deepEqual(rerun.applied, []);
-        assert.deepEqual(rerun.skipped, [1, 2, 3, 4, 5]);
+        assert.deepEqual(rerun.skipped, [1, 2, 3, 4, 5, 6, 7]);
       } finally {
         reopened.close();
       }

@@ -10,7 +10,8 @@ const UPLOAD_JSON_LIMIT_4MB = 4 * 1024 * 1024; // 4 MiB JSON limit for base64 im
  *   storefrontService: import('../../domain/StorefrontService').StorefrontService,
  *   storefrontRepository: import('../../storage/repositories/StorefrontRepository').StorefrontRepository,
  *   partnerRepository: import('../../storage/repositories/PartnerRepository').PartnerRepository,
- *   mediaStorageService: import('../MediaStorageService').MediaStorageService
+ *   mediaStorageService: import('../MediaStorageService').MediaStorageService,
+ *   sseManager?: import('../events/SseManager').SseManager
  * }} deps
  */
 function createStorefrontRoutes(deps) {
@@ -19,7 +20,16 @@ function createStorefrontRoutes(deps) {
     storefrontRepository,
     partnerRepository,
     mediaStorageService,
+    sseManager,
   } = deps;
+
+  const emitSse = (eventType, partnerId, payload) => {
+    try {
+      sseManager?.broadcast({ eventType, partnerId, payload });
+    } catch {
+      // Ignore realtime broadcast errors
+    }
+  };
 
   return [
     {
@@ -51,6 +61,10 @@ function createStorefrontRoutes(deps) {
             mediaStorageService.deleteByUrl(prevConfig.logo_url, params.partnerId);
           }
         }
+
+        emitSse('storefront.updated', params.partnerId, {
+          action: 'config_updated',
+        });
 
         return sendOk(updated);
       },
@@ -90,6 +104,10 @@ function createStorefrontRoutes(deps) {
           return sendError(404, 'PARTNER_NOT_FOUND', 'Parceiro não encontrado.');
         }
         const created = storefrontService.createCategory(params.partnerId, body || {});
+        emitSse('storefront.updated', params.partnerId, {
+          action: 'category_created',
+          categoryId: created.id,
+        });
         return sendOk(created, 201);
       },
     },
@@ -103,6 +121,10 @@ function createStorefrontRoutes(deps) {
           categoryId,
           body || {}
         );
+        emitSse('storefront.updated', params.partnerId, {
+          action: 'category_updated',
+          categoryId: updated.id,
+        });
         return sendOk(updated);
       },
     },
@@ -112,6 +134,10 @@ function createStorefrontRoutes(deps) {
       handler: async ({ params, sendOk }) => {
         const categoryId = decodeURIComponent(params.categoryId);
         const result = storefrontService.deleteCategory(params.partnerId, categoryId);
+        emitSse('storefront.updated', params.partnerId, {
+          action: 'category_deleted',
+          categoryId,
+        });
         return sendOk(result);
       },
     },
@@ -156,6 +182,11 @@ function createStorefrontRoutes(deps) {
           }
         }
 
+        emitSse('storefront.updated', params.partnerId, {
+          action: 'media_uploaded',
+          kind,
+        });
+
         return sendOk(
           {
             url: saved.url,
@@ -196,6 +227,11 @@ function createStorefrontRoutes(deps) {
         if (prevUrl && mediaStorageService) {
           mediaStorageService.deleteByUrl(prevUrl, params.partnerId);
         }
+
+        emitSse('storefront.updated', params.partnerId, {
+          action: 'media_deleted',
+          kind,
+        });
 
         return sendOk({
           ok: true,

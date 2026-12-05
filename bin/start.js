@@ -30,13 +30,14 @@ const { CloudVoiceAdapter } = require('../core/ai/voice/CloudVoiceAdapter');
 const { LocalVoiceAdapter } = require('../core/ai/voice/LocalVoiceAdapter');
 
 const { WhatsAppBaileysAdapter } = require('../core/messaging/adapters/WhatsAppBaileysAdapter');
-const { SessionManager } = require('../core/messaging/SessionManager');
+const { SessionManager, parseSessionKey } = require('../core/messaging/SessionManager');
 const { SessionWatchdog } = require('../core/messaging/SessionWatchdog');
 const { MessageDebouncer } = require('../core/messaging/MessageDebouncer');
 const { OutboundQueueWorker } = require('../core/messaging/OutboundQueueWorker');
 const { PauseController } = require('../core/messaging/PauseController');
 
 const { GatewayServer } = require('../core/gateway/Server');
+const { SseManager } = require('../core/gateway/events/SseManager');
 const { MediaStorageService } = require('../core/gateway/MediaStorageService');
 const { PublicRateLimiter } = require('../core/gateway/middlewares/PublicRateLimiter');
 const { LifecycleManager } = require('../core/lifecycle/LifecycleManager');
@@ -217,6 +218,25 @@ async function bootstrap(options = {}) {
   const customerService = new CustomerService({ dbManager, customerRepository });
   const pdfService = new PdfService();
 
+  // Realtime SSE Manager (shared across Layers 3, 4 and 5 without circular dependency)
+  const sseManager = new SseManager();
+  const emitRealtime = (evt) => {
+    try {
+      if (evt && evt.eventType) {
+        sseManager.broadcast(evt);
+      }
+    } catch {
+      // Non-fatal realtime broadcast error
+    }
+  };
+  const resolvePartnerFromSessionKey = (sk) => {
+    try {
+      return parseSessionKey(sk).partnerId || null;
+    } catch {
+      return null;
+    }
+  };
+
   // Layer 3 — AI Engine, PromptPin & VoiceAdapter
   const promptPin = new PromptPin();
   promptPin.verifyAtBoot({ strict: true });
@@ -243,6 +263,7 @@ async function bootstrap(options = {}) {
     orderRepository,
     storefrontRepository,
     publicBaseUrl: options.publicBaseUrl,
+    onRealtimeEvent: emitRealtime,
   });
 
   // Layer 4 — Resilient Messaging
@@ -257,9 +278,35 @@ async function bootstrap(options = {}) {
         sessionManagerRef
           ? sessionManagerRef.resolveSessionPaths(sk).authDir
           : path.resolve(process.cwd(), 'workspace', 'sessions', DatabaseManager.sanitizeKey(sk), 'baileys_auth'),
-      partnerIdResolver: (sk) => {
-        const { parseSessionKey } = require('../core/messaging/SessionManager');
-        return parseSessionKey(sk).partnerId;
+      partnerIdResolver: resolvePartnerFromSessionKey,
+      onQrUpdate: (payload) => {
+        const partnerId = resolvePartnerFromSessionKey(payload?.sessionKey);
+        if (partnerId) {
+          emitRealtime({
+            eventType: 'channel.qr_updated',
+            partnerId,
+            payload: {
+              sessionKey: payload?.sessionKey || null,
+              status:
+                payload?.qrBase64 || payload?.rawQr
+                  ? 'QR_PENDING'
+                  : payload?.status || 'QR_PENDING',
+            },
+          });
+        }
+      },
+      onConnectionChange: (payload) => {
+        const partnerId = resolvePartnerFromSessionKey(payload?.sessionKey);
+        if (partnerId) {
+          emitRealtime({
+            eventType: 'channel.status_changed',
+            partnerId,
+            payload: {
+              sessionKey: payload?.sessionKey || null,
+              status: payload?.status || 'DISCONNECTED',
+            },
+          });
+        }
       },
     });
 
@@ -280,6 +327,7 @@ async function bootstrap(options = {}) {
     customerRepository,
     conversationRepository,
     queueRepository,
+    onRealtimeEvent: emitRealtime,
   });
   sessionManagerRef = sessionManager;
   storefrontService.sessionManager = sessionManager;
@@ -326,9 +374,9 @@ async function bootstrap(options = {}) {
     agentEngine,
     sessionManager,
     pauseController,
+    sseManager,
   });
 
-  // Forward guard & appointment/order commits from AgentEngine or SessionManager to SSE/Webhooks if desired
   lifecycle.register('http-gateway', () => server.close());
   lifecycle.register('storefront-cache-and-limiter', () => {
     storefrontService.clearCache();

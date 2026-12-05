@@ -185,6 +185,9 @@ html, body {
   background-position: center;
   color: #ffffff;
   padding: 46px 24px;
+  min-height: 220px;
+  display: flex;
+  align-items: center;
   position: relative;
   overflow: hidden;
 }
@@ -199,6 +202,7 @@ html, body {
 .store-cover-content {
   position: relative;
   z-index: 2;
+  width: 100%;
   max-width: 1120px;
   margin: 0 auto;
 }
@@ -236,6 +240,45 @@ html, body {
   font-size: 14px;
   line-height: 1.45;
   font-weight: 600;
+}
+
+/* Custom Storefront Notice Board */
+.custom-notice-banner {
+  border-radius: var(--radius-md);
+  padding: 12px 16px;
+  margin-bottom: 16px;
+  font-size: 14px;
+  line-height: 1.45;
+}
+
+.custom-notice-banner.is-info {
+  background: #eff6ff;
+  border: 1px solid #bfdbfe;
+  color: #1e3a8a;
+}
+
+.custom-notice-banner.is-highlight {
+  background: color-mix(in srgb, var(--brand-accent) 12%, #ffffff);
+  border: 1px solid color-mix(in srgb, var(--brand-accent) 45%, transparent);
+  color: var(--brand-primary);
+}
+
+.custom-notice-banner.is-warning {
+  background: var(--warning-bg);
+  border: 1px solid var(--warning-border);
+  color: var(--warning-text);
+}
+
+.custom-notice-title {
+  display: block;
+  font-weight: 700;
+  margin-bottom: 4px;
+}
+
+.custom-notice-message {
+  display: block;
+  font-weight: 500;
+  white-space: pre-line;
 }
 
 /* Main Container */
@@ -462,12 +505,15 @@ html, body {
 }
 
 .product-thumb {
-  height: 170px;
+  height: 260px;
   border-radius: 12px;
   background: linear-gradient(145deg, #f8fafc, #eef2f6);
   border: 1px solid #edf1f5;
-  display: grid;
-  place-items: center;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 8px;
+  box-sizing: border-box;
   margin-bottom: 12px;
   overflow: hidden;
   cursor: pointer;
@@ -478,10 +524,12 @@ html, body {
 }
 
 .product-thumb img {
-  width: 100%;
-  height: 100%;
+  max-width: 100%;
+  max-height: 100%;
+  width: auto;
+  height: auto;
   object-fit: contain;
-  padding: 6px;
+  display: block;
 }
 
 .product-meta-row {
@@ -883,7 +931,11 @@ html, body {
     grid-template-columns: repeat(auto-fill, minmax(165px, 1fr));
     gap: 12px;
   }
+  .store-cover-hero {
+    min-height: 170px;
+    padding: 32px 18px;
+  }
   .product-thumb {
-    height: 135px;
+    height: 200px;
   }
 }

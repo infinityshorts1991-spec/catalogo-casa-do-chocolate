@@ -8,6 +8,12 @@ const path = require('node:path');
 const { IndexedDbAdapter } = require('../app-web/src/storage/IndexedDbAdapter');
 const { CapacitorSqliteAdapter } = require('../app-web/src/storage/CapacitorSqliteAdapter');
 const { SyncQueue } = require('../app-web/src/sync/SyncQueue');
+const {
+  VIEW_EVENT_MAP,
+  shouldViewHandleEvent,
+  parseSseChunk,
+  RealtimeStreamClient,
+} = require('../app-web/src/sync/RealtimeStreamClient');
 const { createEnvironmentPorts } = require('../app-web/src/ports/EnvironmentPorts');
 const { mountAutonmaxUI } = require('../app-web/src/config/FrontendInitConfig');
 const { AuthScreen } = require('../app-web/src/components/AuthScreen');
@@ -837,5 +843,215 @@ describe('Layer 6 — Interface Híbrida Offline-First (SPA/PWA + Capacitor) & D
       bootstrapSrc,
       /window\.open\(\s*`\/api\/v1\/partners\/\$\{encodeURIComponent\(partnerId\)\}\/(?:appointments|orders)\/pdf/
     );
+  });
+
+  test('15. parseSseChunk ignora heartbeats, reconstrói frames fragmentados em múltiplos chunks e faz parse JSON seguro', () => {
+    const chunk1 = ': heartbeat\n\nevent: connected\ndata: {"clientId":"sse_1","part';
+    const r1 = parseSseChunk(chunk1);
+    assert.equal(r1.events.length, 0);
+    assert.equal(r1.remainder, 'event: connected\ndata: {"clientId":"sse_1","part');
+
+    const chunk2 =
+      r1.remainder +
+      'nerId":"prt-1"}\n\nid: 42\nevent: order.confirmed\ndata: {"orderId":"ord-9"}\r\n\r\nevent: raw.ping\ndata: ok\n\n';
+    const r2 = parseSseChunk(chunk2);
+    assert.equal(r2.remainder, '');
+    assert.equal(r2.events.length, 3);
+    assert.deepEqual(r2.events[0], {
+      event: 'connected',
+      data: { clientId: 'sse_1', partnerId: 'prt-1' },
+      id: null,
+    });
+    assert.deepEqual(r2.events[1], {
+      event: 'order.confirmed',
+      data: { orderId: 'ord-9' },
+      id: '42',
+    });
+    assert.deepEqual(r2.events[2], {
+      event: 'raw.ping',
+      data: 'ok',
+      id: null,
+    });
+
+    const hbOnly = parseSseChunk(': heartbeat\r\n\r\n');
+    assert.equal(hbOnly.events.length, 0);
+    assert.equal(hbOnly.remainder, '');
+  });
+
+  test('16. shouldViewHandleEvent roteia eventos corretamente para todas as 7 views + waModalOpen', () => {
+    // dashboard
+    for (const evt of [
+      'partner.updated',
+      'catalog.updated',
+      'order.confirmed',
+      'order.cancelled',
+      'appointment.confirmed',
+      'appointment.cancelled',
+      'storefront.updated',
+      'channel.status_changed',
+      'channel.qr_updated',
+      'conversation.pause_changed',
+    ]) {
+      assert.equal(shouldViewHandleEvent('dashboard', evt), true);
+    }
+    assert.equal(shouldViewHandleEvent('dashboard', 'conversation.message_created'), false);
+
+    // storefront
+    assert.equal(shouldViewHandleEvent('storefront', 'storefront.updated'), true);
+    assert.equal(shouldViewHandleEvent('storefront', 'catalog.updated'), true);
+    assert.equal(shouldViewHandleEvent('storefront', 'order.confirmed'), true);
+    assert.equal(shouldViewHandleEvent('storefront', 'order.cancelled'), true);
+    assert.equal(shouldViewHandleEvent('storefront', 'partner.updated'), true);
+    assert.equal(shouldViewHandleEvent('storefront', 'appointment.confirmed'), false);
+
+    // catalog
+    assert.equal(shouldViewHandleEvent('catalog', 'catalog.updated'), true);
+    assert.equal(shouldViewHandleEvent('catalog', 'storefront.updated'), true);
+    assert.equal(shouldViewHandleEvent('catalog', 'order.confirmed'), false);
+
+    // appointments
+    assert.equal(shouldViewHandleEvent('appointments', 'appointment.confirmed'), true);
+    assert.equal(shouldViewHandleEvent('appointments', 'appointment.cancelled'), true);
+    assert.equal(shouldViewHandleEvent('appointments', 'order.confirmed'), false);
+
+    // orders
+    assert.equal(shouldViewHandleEvent('orders', 'order.confirmed'), true);
+    assert.equal(shouldViewHandleEvent('orders', 'order.cancelled'), true);
+    assert.equal(shouldViewHandleEvent('orders', 'appointment.confirmed'), false);
+
+    // conversations
+    assert.equal(shouldViewHandleEvent('conversations', 'conversation.message_created'), true);
+    assert.equal(shouldViewHandleEvent('conversations', 'conversation.pause_changed'), true);
+    assert.equal(shouldViewHandleEvent('conversations', 'catalog.updated'), false);
+
+    // channel + waModalOpen override
+    assert.equal(shouldViewHandleEvent('channel', 'channel.status_changed'), true);
+    assert.equal(shouldViewHandleEvent('channel', 'channel.qr_updated'), true);
+    assert.equal(shouldViewHandleEvent('channel', 'order.confirmed'), false);
+    assert.equal(shouldViewHandleEvent('orders', 'channel.qr_updated', { waModalOpen: true }), true);
+    assert.equal(shouldViewHandleEvent('orders', 'channel.status_changed', { waModalOpen: true }), true);
+    assert.equal(Object.keys(VIEW_EVENT_MAP).length, 7);
+  });
+
+  test('17. RealtimeStreamClient envia Bearer no header (zero token na URL), para em 401, reconecta após queda de rede e encerra limpo no stop()', async () => {
+    function makeStreamBody(chunks, { hangAfterChunks = false, signal } = {}) {
+      const encoder = new TextEncoder();
+      let idx = 0;
+      return {
+        getReader() {
+          return {
+            async read() {
+              if (idx < chunks.length) {
+                return { value: encoder.encode(chunks[idx++]), done: false };
+              }
+              if (hangAfterChunks && signal && !signal.aborted) {
+                return await new Promise((resolve) => {
+                  signal.addEventListener('abort', () => resolve({ value: undefined, done: true }), {
+                    once: true,
+                  });
+                });
+              }
+              return { value: undefined, done: true };
+            },
+          };
+        },
+      };
+    }
+
+    // 1. Reconexão após queda de rede + Bearer header + entrega de evento
+    const requests = [];
+    const events = [];
+    const statuses = [];
+    let attempt = 0;
+
+    const client = new RealtimeStreamClient({
+      getBaseUrl: () => 'https://api.autonmax.local',
+      getToken: () => 'jwt-sse-secret',
+      minRetryMs: 25,
+      maxRetryMs: 100,
+      onEvent: (evt) => events.push(evt),
+      onStatusChange: (s) => statuses.push(s),
+      fetchImpl: async (url, init) => {
+        attempt += 1;
+        requests.push({ url, init });
+        if (attempt === 1) {
+          throw new Error('NETWORK_DROP');
+        }
+        return {
+          ok: true,
+          status: 200,
+          body: makeStreamBody(
+            [
+              ': heartbeat\n\n',
+              'event: connected\ndata: {"partnerId":"prt-1"}\n\n',
+              'event: order.confirmed\ndata: {"orderId":"ord-1"}\n\n',
+            ],
+            { hangAfterChunks: true, signal: init.signal }
+          ),
+        };
+      },
+    });
+
+    client.start();
+    for (let i = 0; i < 40 && events.length < 2; i += 1) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
+
+    assert.equal(requests.length >= 2, true);
+    for (const req of requests) {
+      assert.equal(req.url, 'https://api.autonmax.local/api/v1/events/stream');
+      assert.equal(req.url.includes('token='), false);
+      assert.equal(req.init.headers.Authorization, 'Bearer jwt-sse-secret');
+      assert.equal(req.init.headers.Accept, 'text/event-stream');
+    }
+    assert.equal(events[0].event, 'connected');
+    assert.equal(events[1].event, 'order.confirmed');
+    assert.equal(client.getState().status, 'connected');
+
+    client.stop();
+    assert.equal(client.getState().running, false);
+    assert.equal(client.getState().status, 'stopped');
+
+    // 2. HTTP 401 para definitivamente sem loop de reconexão
+    let calls401 = 0;
+    const statuses401 = [];
+    const client401 = new RealtimeStreamClient({
+      getBaseUrl: () => 'https://api.autonmax.local',
+      getToken: () => 'expired-jwt',
+      minRetryMs: 15,
+      maxRetryMs: 30,
+      onStatusChange: (s) => statuses401.push(s),
+      fetchImpl: async () => {
+        calls401 += 1;
+        return { ok: false, status: 401, body: null };
+      },
+    });
+    client401.start();
+    await new Promise((r) => setTimeout(r, 70));
+    assert.equal(calls401, 1);
+    assert.equal(client401.getState().status, 'unauthorized');
+    assert.equal(client401.getState().running, false);
+    assert.equal(statuses401.includes('unauthorized'), true);
+    client401.stop();
+  });
+
+  test('18. bootstrap.js integra RealtimeStreamClient, visibilitychange, proteção de foco/rascunho e preserva botões manuais', () => {
+    const bootstrapSrc = fs.readFileSync(
+      path.join(VNEXT_ROOT, 'app-web/src/bootstrap.js'),
+      'utf8'
+    );
+    assert.match(bootstrapSrc, /RealtimeStreamClient/);
+    assert.match(bootstrapSrc, /shouldViewHandleEvent/);
+    assert.match(bootstrapSrc, /visibilitychange/);
+    assert.match(bootstrapSrc, /isUserEditingUnsafeToRerender/);
+    assert.match(bootstrapSrc, /pendingRealtimeRefresh/);
+    assert.match(bootstrapSrc, /focusout/);
+    assert.match(bootstrapSrc, /captureScrollPosition/);
+    assert.match(bootstrapSrc, /restoreScrollPosition/);
+
+    // Botões manuais obrigatórios da Layer 11 preservados
+    assert.match(bootstrapSrc, /'sync-now'/);
+    assert.match(bootstrapSrc, /'refresh-dashboard'/);
+    assert.match(bootstrapSrc, /'force-qr'/);
   });
 });

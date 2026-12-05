@@ -604,7 +604,8 @@ class AgentEngine {
    *   nowFn?: () => Date,
    *   maxContextTokens?: number,
    *   maxToolIterations?: number,
-   *   tokenEstimator?: (text: string) => number
+   *   tokenEstimator?: (text: string) => number,
+   *   onRealtimeEvent?: (event: { eventType: string, partnerId: string | null, payload: Record<string, unknown> }) => void
    * }} deps
    */
   constructor(deps = {}) {
@@ -677,6 +678,25 @@ class AgentEngine {
         : MAX_TOOL_ITERATIONS
     );
     this.tokenEstimator = deps.tokenEstimator || estimateTokens;
+    this.onRealtimeEvent =
+      typeof deps.onRealtimeEvent === 'function' ? deps.onRealtimeEvent : null;
+  }
+
+  /**
+   * Emits a realtime UI event safely without ever interrupting conversational turns.
+   * @private
+   */
+  _emitRealtime(eventType, partnerId, payload = {}) {
+    if (!this.onRealtimeEvent) return;
+    try {
+      this.onRealtimeEvent({
+        eventType,
+        partnerId: partnerId ? String(partnerId) : null,
+        payload,
+      });
+    } catch {
+      // Never allow realtime broadcast failures to interrupt AI turns
+    }
   }
 
   /**
@@ -1055,6 +1075,12 @@ class AgentEngine {
             confirmed: args.confirmed,
             idempotencyKey: args.idempotency_key || null,
           });
+          if (res?.ok && !res?.idempotent) {
+            this._emitRealtime('appointment.confirmed', partnerId, {
+              appointmentId: res.appointment?.id || null,
+              source: 'agent',
+            });
+          }
           return { ...res, committed: true };
         }
         case 'create_order': {
@@ -1102,19 +1128,43 @@ class AgentEngine {
             confirmed: args.confirmed,
             idempotencyKey: args.idempotency_key || null,
           });
+          if (res?.ok && !res?.idempotent) {
+            this._emitRealtime('order.confirmed', partnerId, {
+              orderId: res.order?.id || null,
+              source: 'agent',
+            });
+            this._emitRealtime('catalog.updated', partnerId, {
+              action: 'stock_decremented',
+              source: 'agent',
+            });
+          }
           return { ...res, committed: true };
         }
         case 'cancel_appointment': {
-          return this.bookingService.cancelAppointment({
+          const res = this.bookingService.cancelAppointment({
             partnerId,
             appointmentId: args.appointment_id,
           });
+          if (res?.ok && !res?.alreadyCancelled) {
+            this._emitRealtime('appointment.cancelled', partnerId, {
+              appointmentId: res.appointment?.id || args?.appointment_id || null,
+              source: 'agent',
+            });
+          }
+          return res;
         }
         case 'cancel_order': {
-          return this.orderService.cancelOrder({
+          const res = this.orderService.cancelOrder({
             partnerId,
             orderId: args.order_id,
           });
+          if (res?.ok && !res?.alreadyCancelled) {
+            this._emitRealtime('order.cancelled', partnerId, {
+              orderId: res.order?.id || args?.order_id || null,
+              source: 'agent',
+            });
+          }
+          return res;
         }
         case 'list_customer_records': {
           if (!customerId) {
@@ -1258,6 +1308,11 @@ class AgentEngine {
         origin: effectiveOrigin,
       },
     });
+    this._emitRealtime('conversation.message_created', partnerId, {
+      conversationId,
+      direction: 'INBOUND',
+      role: 'user',
+    });
 
     const softPauseEnabled = context?.partner?.feature_flags?.softPause !== false;
     const currentUserText = extractCurrentUserText(inspection.sanitized, rawUserMessage);
@@ -1282,6 +1337,11 @@ class AgentEngine {
             origin: effectiveOrigin,
             humanHandoffReason: 'CUSTOMER_REQUESTED_HUMAN',
           },
+        });
+        this._emitRealtime('conversation.message_created', partnerId, {
+          conversationId,
+          direction: 'OUTBOUND',
+          role: 'assistant',
         });
       }
 
@@ -1622,6 +1682,11 @@ class AgentEngine {
         offeringMode: context.offeringSummary?.mode || 'EMPTY',
         origin: effectiveOrigin,
       },
+    });
+    this._emitRealtime('conversation.message_created', partnerId, {
+      conversationId,
+      direction: 'OUTBOUND',
+      role: 'assistant',
     });
 
     return {

@@ -6,7 +6,8 @@ const { parseSessionKey } = require('../../messaging/SessionManager');
  * Registers Channel & WhatsApp Session routes (`/api/v1/channels/sessions*`).
  * @param {{
  *   sessionManager: import('../../messaging/SessionManager').SessionManager,
- *   authMiddleware: import('../middlewares/AuthMiddleware').AuthMiddleware
+ *   authMiddleware: import('../middlewares/AuthMiddleware').AuthMiddleware,
+ *   sseManager?: import('../events/SseManager').SseManager
  * }} deps
  */
 function toPublicSessionDto(entry) {
@@ -19,7 +20,16 @@ function toPublicSessionDto(entry) {
 }
 
 function createChannelRoutes(deps) {
-  const { sessionManager, authMiddleware } = deps;
+  const { sessionManager, authMiddleware, sseManager } = deps;
+
+  const emitSse = (eventType, partnerId, payload) => {
+    if (!partnerId) return;
+    try {
+      sseManager?.broadcast({ eventType, partnerId, payload });
+    } catch {
+      // Ignore realtime broadcast errors
+    }
+  };
 
   function authorizeSessionKey(auth, rawSessionKey, sendError) {
     let decoded;
@@ -79,11 +89,18 @@ function createChannelRoutes(deps) {
           typeof adapter.getSessionDiagnostics === 'function'
             ? adapter.getSessionDiagnostics(entry.sessionKey)
             : null;
+        const effectiveStatus = diag?.status || status;
+
+        emitSse('channel.status_changed', partnerId, {
+          sessionKey: entry.sessionKey,
+          action: 'connect',
+          status: effectiveStatus,
+        });
 
         return sendOk(
           {
             ...toPublicSessionDto(entry),
-            status: diag?.status || status,
+            status: effectiveStatus,
             qrCodeBase64: qr?.qrBase64 || null,
             rawText: qr?.rawText || null,
             phoneNumber: diag?.phoneNumber || null,
@@ -133,10 +150,19 @@ function createChannelRoutes(deps) {
           typeof adapter.getSessionDiagnostics === 'function'
             ? adapter.getSessionDiagnostics(parsed.canonicalKey)
             : null;
+        const effectiveStatus = diag?.status || status;
+
+        if (force) {
+          emitSse('channel.status_changed', parsed.partnerId, {
+            sessionKey: parsed.canonicalKey,
+            action: 'force_qr',
+            status: effectiveStatus,
+          });
+        }
 
         return sendOk({
           sessionKey: parsed.canonicalKey,
-          status: diag?.status || status,
+          status: effectiveStatus,
           qrCodeBase64: qr?.qrBase64 || null,
           rawText: qr?.rawText || null,
           phoneNumber: diag?.phoneNumber || null,
@@ -155,6 +181,11 @@ function createChannelRoutes(deps) {
           wipeAuth: body.wipeAuth === true,
         });
         const status = await sessionManager.channelAdapter.getStatus(parsed.canonicalKey);
+        emitSse('channel.status_changed', parsed.partnerId, {
+          sessionKey: parsed.canonicalKey,
+          action: 'disconnect',
+          status,
+        });
         return sendOk({ sessionKey: parsed.canonicalKey, status });
       },
     },
