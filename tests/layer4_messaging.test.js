@@ -1073,4 +1073,417 @@ describe('Layer 4 — Mensageria Resiliente, Debouncer & Fila Anti-Ban', () => {
       await fx.cleanup();
     }
   });
+
+  test('13. Bad MAC respeita teto maxCorruptedResets, backoff sem zerar reconnectAttempts, estaciona em STANDBY e forceResetPairing zera contador', async () => {
+    let makeSocketCalls = 0;
+    const mockSocks = [];
+    const connectionEvents = [];
+    const warnLogs = [];
+
+    const adapter = new WhatsAppBaileysAdapter({
+      retryDelays: [15],
+      maxCorruptedResets: 2,
+      corruptedRetryBackoffMs: 15,
+      onConnectionChange: (evt) => connectionEvents.push(evt),
+      logger: {
+        warn: (...args) => warnLogs.push(args.join(' ')),
+      },
+      baileysLoader: () => ({
+        makeWASocket: () => {
+          makeSocketCalls += 1;
+          const sock = {
+            user: null,
+            ev: new EventEmitter(),
+            ws: { close() {} },
+            end() {},
+          };
+          mockSocks.push(sock);
+          return sock;
+        },
+        useMultiFileAuthState: async () => ({
+          state: { creds: {}, keys: {} },
+          saveCreds: async () => {},
+        }),
+        DisconnectReason: { loggedOut: 401 },
+        Browsers: { ubuntu: (b) => ['Ubuntu', b, '22.04'] },
+      }),
+      qrCodeLoader: () => ({
+        async toDataURL(qr) {
+          return `data:image/png;base64,${Buffer.from(qr).toString('base64')}`;
+        },
+      }),
+    });
+
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'autonmax-l4-badmac-cap-'));
+    const authDir = path.join(tmpDir, 'pme_usr_cap', 'baileys_auth');
+    adapter.authDirResolver = () => authDir;
+
+    try {
+      const sessionKey = 'pme:usr_cap';
+      await adapter.connect(sessionKey);
+      fs.writeFileSync(path.join(authDir, 'creds.json'), '{"bad":1}');
+      fs.writeFileSync(path.join(authDir, 'session.json'), '{"keep":true}');
+      fs.writeFileSync(path.join(authDir, 'active_context.json'), '{"keep":true}');
+
+      // 1ª queda Bad MAC: purga credenciais (preserva metadados), corruptedResetCount === 1
+      mockSocks[0].ev.emit('connection.update', {
+        connection: 'close',
+        lastDisconnect: { error: new Error('Bad MAC Error: Decryption failed') },
+      });
+      await new Promise((r) => setTimeout(r, 15));
+
+      let diag = adapter.getSessionDiagnostics(sessionKey);
+      assert.equal(diag.status, 'RECONNECTING');
+      assert.equal(diag.corruptedResetCount, 1);
+      assert.equal(diag.reconnectAttempts, 0);
+      assert.equal(fs.existsSync(path.join(authDir, 'creds.json')), false);
+      assert.equal(fs.existsSync(path.join(authDir, 'session.json')), true);
+      assert.equal(fs.existsSync(path.join(authDir, 'active_context.json')), true);
+
+      // Reabre e sofre 1 queda transitória para incrementar reconnectAttempts antes da 2ª Bad MAC
+      await adapter.connect(sessionKey);
+      mockSocks[1].ev.emit('connection.update', {
+        connection: 'close',
+        lastDisconnect: { error: new Error('Transient network drop') },
+      });
+      await new Promise((r) => setTimeout(r, 45));
+      assert.equal(mockSocks.length, 3);
+      assert.equal(adapter.getSessionDiagnostics(sessionKey).reconnectAttempts, 1);
+
+      // 2ª queda Bad MAC: ainda purga e reconecta, SEM zerar reconnectAttempts
+      fs.writeFileSync(path.join(authDir, 'creds.json'), '{"bad":2}');
+      mockSocks[2].ev.emit('connection.update', {
+        connection: 'close',
+        lastDisconnect: { error: new Error('No matching sessions found') },
+      });
+      await new Promise((r) => setTimeout(r, 10));
+
+      diag = adapter.getSessionDiagnostics(sessionKey);
+      assert.equal(diag.status, 'RECONNECTING');
+      assert.equal(diag.corruptedResetCount, 2);
+      assert.equal(diag.reconnectAttempts, 1);
+      assert.equal(fs.existsSync(path.join(authDir, 'creds.json')), false);
+
+      // Aguarda backoff curto (15ms) reconectar
+      await new Promise((r) => setTimeout(r, 45));
+      assert.equal(mockSocks.length, 4);
+
+      // 3ª queda Bad MAC: NÃO purga novo creds.json, NÃO agenda timer, estaciona em STANDBY
+      const callsBefore3rd = makeSocketCalls;
+      fs.writeFileSync(path.join(authDir, 'creds.json'), '{"keep_on_standby":true}');
+      mockSocks[3].ev.emit('connection.update', {
+        connection: 'close',
+        lastDisconnect: { error: new Error('Bad MAC') },
+      });
+      await new Promise((r) => setTimeout(r, 50));
+
+      diag = adapter.getSessionDiagnostics(sessionKey);
+      assert.equal(diag.status, 'STANDBY');
+      assert.equal(diag.corruptedResetCount, 2);
+      assert.equal(fs.existsSync(path.join(authDir, 'creds.json')), true);
+      assert.equal(makeSocketCalls, callsBefore3rd);
+      assert.equal(adapter._sessions.get(sessionKey).reconnectTimer, null);
+      assert.ok(
+        connectionEvents.some(
+          (e) => e.status === 'STANDBY' && e.reason === 'CORRUPTED_SESSION_MAX_RESETS'
+        )
+      );
+      assert.ok(warnLogs.some((line) => line.includes('STANDBY')));
+
+      // forceResetPairing zera corruptedResetCount para 0
+      const resetRes = await adapter.forceResetPairing(sessionKey);
+      assert.equal(resetRes.ok, true);
+      assert.equal(adapter.getSessionDiagnostics(sessionKey).corruptedResetCount, 0);
+      assert.equal(fs.existsSync(path.join(authDir, 'creds.json')), false);
+    } finally {
+      await adapter.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  test('14. makeWASocket recebe opções seguras (logger silent throttled, maxMsgRetryCount, retryRequestDelayMs) e BoundedRetryCache faz evicção FIFO e flush no close', async () => {
+    let capturedConfig = null;
+    const warnLogs = [];
+
+    const adapter = new WhatsAppBaileysAdapter({
+      logger: {
+        warn: (...args) => warnLogs.push(args.join(' ')),
+      },
+      baileysLoader: () => ({
+        makeWASocket: (cfg) => {
+          capturedConfig = cfg;
+          return {
+            user: null,
+            ev: new EventEmitter(),
+            ws: { close() {} },
+            end() {},
+          };
+        },
+        useMultiFileAuthState: async () => ({
+          state: { creds: {}, keys: {} },
+          saveCreds: async () => {},
+        }),
+        DisconnectReason: { loggedOut: 401 },
+        Browsers: { ubuntu: (b) => ['Ubuntu', b, '22.04'] },
+      }),
+      qrCodeLoader: () => ({
+        async toDataURL(qr) {
+          return `data:image/png;base64,${Buffer.from(qr).toString('base64')}`;
+        },
+      }),
+    });
+
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'autonmax-l4-opts-'));
+    adapter.authDirResolver = (sk) => path.join(tmpDir, sk.replace(/:/g, '_'));
+
+    try {
+      const sessionKey = 'pme:usr_opts';
+      await adapter.connect(sessionKey);
+
+      assert.ok(capturedConfig);
+      assert.equal(capturedConfig.logger.level, 'silent');
+      assert.equal(capturedConfig.logger.child({ class: 'baileys' }), capturedConfig.logger);
+      assert.equal(capturedConfig.maxMsgRetryCount, 3);
+      assert.equal(capturedConfig.retryRequestDelayMs, 2500);
+
+      // Throttle de error/fatal: múltiplas chamadas geram apenas 1 linha resumida na janela de 30s
+      capturedConfig.logger.error('err-1');
+      capturedConfig.logger.error('err-2');
+      capturedConfig.logger.fatal('fatal-3');
+      assert.equal(warnLogs.length, 1);
+      assert.match(warnLogs[0], /baileys error: err-1/);
+
+      // BoundedRetryCache: set/get/del, refresh de chave existente e evicção FIFO acima de 500
+      const cache = capturedConfig.msgRetryCounterCache;
+      assert.equal(typeof cache.get, 'function');
+      assert.equal(typeof cache.set, 'function');
+      assert.equal(typeof cache.del, 'function');
+      assert.equal(typeof cache.flushAll, 'function');
+
+      cache.set('temp', 1);
+      assert.equal(cache.get('temp'), 1);
+      cache.del('temp');
+      assert.equal(cache.get('temp'), undefined);
+
+      for (let i = 0; i < 500; i += 1) {
+        cache.set(`k${i}`, i);
+      }
+      // Atualiza k0 (renova ordem FIFO) antes de inserir mais 5 chaves
+      cache.set('k0', 999);
+      for (let i = 500; i < 505; i += 1) {
+        cache.set(`k${i}`, i);
+      }
+
+      assert.equal(cache.get('k0'), 999);
+      for (let i = 1; i <= 5; i += 1) {
+        assert.equal(cache.get(`k${i}`), undefined);
+      }
+      assert.equal(cache.get('k6'), 6);
+      assert.equal(cache.get('k504'), 504);
+
+      // close() limpa o retryCache via flushAll()
+      await adapter.close();
+      assert.equal(cache.get('k0'), undefined);
+      assert.equal(cache.get('k504'), undefined);
+    } finally {
+      await adapter.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  test('15. libsignal log throttle fica desligado por padrão quando NODE_ENV=test', async () => {
+    const prevNodeEnv = process.env.NODE_ENV;
+    const prevConsoleError = console.error;
+    const prevConsoleWarn = console.warn;
+    process.env.NODE_ENV = 'test';
+
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'autonmax-l4-libsignal-off-'));
+    const adapter = new WhatsAppBaileysAdapter({
+      baileysLoader: () => ({
+        makeWASocket: () => ({
+          user: null,
+          ev: new EventEmitter(),
+          ws: { close() {} },
+          end() {},
+        }),
+        useMultiFileAuthState: async () => ({
+          state: { creds: {}, keys: {} },
+          saveCreds: async () => {},
+        }),
+        DisconnectReason: { loggedOut: 401 },
+        Browsers: { ubuntu: (b) => ['Ubuntu', b, '22.04'] },
+      }),
+      qrCodeLoader: () => ({
+        async toDataURL(qr) {
+          return `data:image/png;base64,${Buffer.from(qr).toString('base64')}`;
+        },
+      }),
+    });
+    adapter.authDirResolver = (sk) => path.join(tmpDir, sk.replace(/:/g, '_'));
+
+    try {
+      await adapter.connect('pme:usr_libsignal_off');
+      assert.equal(console.error, prevConsoleError);
+      assert.equal(console.warn, prevConsoleWarn);
+    } finally {
+      await adapter.close();
+      if (prevNodeEnv === undefined) {
+        delete process.env.NODE_ENV;
+      } else {
+        process.env.NODE_ENV = prevNodeEnv;
+      }
+      console.error = prevConsoleError;
+      console.warn = prevConsoleWarn;
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  test('16. libsignal log throttle agrupa rajada em 1 aviso imediato + 1 resumo e preserva pass-through intacto', async () => {
+    const origConsoleError = console.error;
+    const origConsoleWarn = console.warn;
+    const errorCalls = [];
+    const warnCalls = [];
+    console.error = (...args) => errorCalls.push(args);
+    console.warn = (...args) => warnCalls.push(args);
+
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'autonmax-l4-libsignal-throttle-'));
+    const adapter = new WhatsAppBaileysAdapter({
+      enableLibsignalLogThrottle: true,
+      libsignalThrottleMs: 80,
+      baileysLoader: () => ({
+        makeWASocket: () => ({
+          user: null,
+          ev: new EventEmitter(),
+          ws: { close() {} },
+          end() {},
+        }),
+        useMultiFileAuthState: async () => ({
+          state: { creds: {}, keys: {} },
+          saveCreds: async () => {},
+        }),
+        DisconnectReason: { loggedOut: 401 },
+        Browsers: { ubuntu: (b) => ['Ubuntu', b, '22.04'] },
+      }),
+      qrCodeLoader: () => ({
+        async toDataURL(qr) {
+          return `data:image/png;base64,${Buffer.from(qr).toString('base64')}`;
+        },
+      }),
+    });
+    adapter.authDirResolver = (sk) => path.join(tmpDir, sk.replace(/:/g, '_'));
+
+    try {
+      await adapter.connect('pme:usr_libsignal_throttle');
+
+      // Rajada de 20 emissões de ruído Signal (10 error + 10 warn)
+      for (let i = 0; i < 10; i += 1) {
+        console.error('Session error:Error: Bad MAC', `stack-frame-${i}`);
+        console.warn('Closing open session in favor of incoming prekey bundle');
+      }
+
+      // Imediatamente: 0 erros emitidos e apenas 1 aviso curto sem stack trace
+      assert.equal(errorCalls.length, 0);
+      assert.equal(warnCalls.length, 1);
+      assert.match(warnCalls[0][0], /^\[WA:libsignal\] Session error: \(stack suppressed;/);
+      assert.equal(warnCalls[0].join(' ').includes('stack-frame-'), false);
+
+      // Pass-through intacto para logs reais / objetos Error / avisos comuns
+      const realErr = new Error('boom');
+      console.error('Erro real do app');
+      console.error(realErr);
+      console.warn('Aviso comum');
+
+      assert.equal(errorCalls.length, 2);
+      assert.deepEqual(errorCalls[0], ['Erro real do app']);
+      assert.equal(errorCalls[1][0], realErr);
+      assert.equal(warnCalls.length, 2);
+      assert.deepEqual(warnCalls[1], ['Aviso comum']);
+
+      // Aguarda janela expirar e valida 1 único resumo agregado
+      await new Promise((r) => setTimeout(r, 130));
+      assert.equal(errorCalls.length, 2);
+      assert.equal(warnCalls.length, 3);
+      assert.match(warnCalls[2][0], /^\[WA:libsignal\] suppressed /);
+      assert.match(warnCalls[2][0], /Session error: x9/);
+      assert.match(warnCalls[2][0], /Closing open session in favor of incoming prekey bundle x10/);
+      assert.equal(warnCalls[2].join(' ').includes('stack-frame-'), false);
+    } finally {
+      await adapter.close();
+      console.error = origConsoleError;
+      console.warn = origConsoleWarn;
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  test('17. libsignal log throttle usa reference counting entre 2 instâncias e restaura console exatamente no último close()', async () => {
+    const origConsoleError = console.error;
+    const origConsoleWarn = console.warn;
+
+    const createAdapter = () => {
+      const adapter = new WhatsAppBaileysAdapter({
+        enableLibsignalLogThrottle: true,
+        libsignalThrottleMs: 80,
+        baileysLoader: () => ({
+          makeWASocket: () => ({
+            user: null,
+            ev: new EventEmitter(),
+            ws: { close() {} },
+            end() {},
+          }),
+          useMultiFileAuthState: async () => ({
+            state: { creds: {}, keys: {} },
+            saveCreds: async () => {},
+          }),
+          DisconnectReason: { loggedOut: 401 },
+          Browsers: { ubuntu: (b) => ['Ubuntu', b, '22.04'] },
+        }),
+        qrCodeLoader: () => ({
+          async toDataURL(qr) {
+            return `data:image/png;base64,${Buffer.from(qr).toString('base64')}`;
+          },
+        }),
+      });
+      return adapter;
+    };
+
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'autonmax-l4-libsignal-rc-'));
+    const adapterA = createAdapter();
+    const adapterB = createAdapter();
+    adapterA.authDirResolver = (sk) => path.join(tmpDir, 'a', sk.replace(/:/g, '_'));
+    adapterB.authDirResolver = (sk) => path.join(tmpDir, 'b', sk.replace(/:/g, '_'));
+
+    try {
+      await adapterA.connect('pme:usr_a');
+      const wrappedError = console.error;
+      const wrappedWarn = console.warn;
+      assert.notEqual(wrappedError, origConsoleError);
+      assert.notEqual(wrappedWarn, origConsoleWarn);
+
+      // Conectar segunda instância reutiliza o mesmo wrapper
+      await adapterB.connect('pme:usr_b');
+      assert.equal(console.error, wrappedError);
+      assert.equal(console.warn, wrappedWarn);
+
+      // Fechar A mantém o filtro ativo porque B ainda possui referência
+      await adapterA.close();
+      assert.equal(console.error, wrappedError);
+      assert.equal(console.warn, wrappedWarn);
+
+      // Disconnect de B também NÃO remove o filtro (evita perder proteção em reconexões)
+      await adapterB.disconnect('pme:usr_b');
+      assert.equal(console.error, wrappedError);
+      assert.equal(console.warn, wrappedWarn);
+
+      // Fechar B restaura exatamente as funções originais
+      await adapterB.close();
+      assert.equal(console.error, origConsoleError);
+      assert.equal(console.warn, origConsoleWarn);
+    } finally {
+      await adapterA.close();
+      await adapterB.close();
+      console.error = origConsoleError;
+      console.warn = origConsoleWarn;
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

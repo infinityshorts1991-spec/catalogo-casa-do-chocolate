@@ -11,6 +11,178 @@ const DEFAULT_RETRY_DELAYS = Object.freeze([
 ]);
 const DEFAULT_STABILITY_RESET_MS = 120_000;
 const DEFAULT_MAX_CONSECUTIVE_FAILURES = 12;
+const DEFAULT_MAX_CORRUPTED_RESETS = 2;
+const DEFAULT_CORRUPTED_RESET_WINDOW_MS = 10 * 60_000;
+const DEFAULT_CORRUPTED_RETRY_BACKOFF_MS = 15_000;
+const DEFAULT_RETRY_CACHE_MAX_ENTRIES = 500;
+const DEFAULT_RETRY_CACHE_TTL_MS = 10 * 60_000;
+const DEFAULT_LOGGER_THROTTLE_MS = 30_000;
+
+const LIBSIGNAL_ERROR_PREFIXES = Object.freeze([
+  'Failed to decrypt message with any known session',
+  'Session error:',
+]);
+const LIBSIGNAL_WARN_PREFIXES = Object.freeze([
+  'Decrypted message with closed session',
+  'Closing open session in favor of incoming prekey bundle',
+]);
+
+let refCount = 0;
+let origError = null;
+let origWarn = null;
+let flushTimer = null;
+let windowActive = false;
+const suppressedByTag = new Map();
+let activeThrottleMs = 30_000;
+
+function matchLibsignalTag(firstArg, prefixes) {
+  if (typeof firstArg !== 'string') return null;
+  for (const prefix of prefixes) {
+    if (firstArg.startsWith(prefix)) return prefix;
+  }
+  return null;
+}
+
+function flushSummary() {
+  flushTimer = null;
+  windowActive = false;
+  if (suppressedByTag.size > 0) {
+    const parts = [];
+    for (const [tag, count] of suppressedByTag.entries()) {
+      parts.push(`${tag} x${count}`);
+    }
+    suppressedByTag.clear();
+    if (origWarn) {
+      origWarn.call(console, `[WA:libsignal] suppressed ${parts.join('; ')}`);
+    }
+  }
+}
+
+function recordLibsignalNoise(tag) {
+  if (!windowActive) {
+    windowActive = true;
+    flushTimer = setTimeout(flushSummary, activeThrottleMs);
+    if (typeof flushTimer.unref === 'function') {
+      flushTimer.unref();
+    }
+    if (origWarn) {
+      origWarn.call(
+        console,
+        `[WA:libsignal] ${tag} (stack suppressed; throttling for ${Math.round(activeThrottleMs / 1000)}s)`
+      );
+    }
+    return;
+  }
+  suppressedByTag.set(tag, (suppressedByTag.get(tag) || 0) + 1);
+}
+
+function acquireLibsignalFilter(throttleMs) {
+  if (refCount === 0) {
+    origError = console.error;
+    origWarn = console.warn;
+    activeThrottleMs = Math.max(50, Number(throttleMs) || 30_000);
+    console.error = function libsignalThrottledError(...args) {
+      const tag = matchLibsignalTag(args[0], LIBSIGNAL_ERROR_PREFIXES);
+      if (tag) {
+        recordLibsignalNoise(tag);
+        return;
+      }
+      return origError.apply(console, args);
+    };
+    console.warn = function libsignalThrottledWarn(...args) {
+      const tag = matchLibsignalTag(args[0], LIBSIGNAL_WARN_PREFIXES);
+      if (tag) {
+        recordLibsignalNoise(tag);
+        return;
+      }
+      return origWarn.apply(console, args);
+    };
+  }
+  refCount += 1;
+}
+
+function releaseLibsignalFilter() {
+  refCount = Math.max(0, refCount - 1);
+  if (refCount === 0) {
+    if (flushTimer) {
+      clearTimeout(flushTimer);
+      flushTimer = null;
+    }
+    windowActive = false;
+    const savedError = origError;
+    const savedWarn = origWarn;
+    try {
+      if (suppressedByTag.size > 0) {
+        flushSummary();
+      }
+    } finally {
+      origError = null;
+      origWarn = null;
+      if (savedError) console.error = savedError;
+      if (savedWarn) console.warn = savedWarn;
+    }
+  }
+}
+
+/**
+ * Bounded, timer-free FIFO + lazy-TTL cache implementing Baileys CacheStore.
+ */
+class BoundedRetryCache {
+  /**
+   * @param {{ maxEntries?: number, ttlMs?: number }} [options]
+   */
+  constructor(options = {}) {
+    this.maxEntries = Math.max(1, Number(options.maxEntries) || DEFAULT_RETRY_CACHE_MAX_ENTRIES);
+    this.ttlMs = Math.max(1, Number(options.ttlMs) || DEFAULT_RETRY_CACHE_TTL_MS);
+    /** @type {Map<string, { value: any, expiresAt: number }>} */
+    this._store = new Map();
+  }
+
+  /**
+   * Removes expired entries lazily without creating timers.
+   * @param {number} now
+   * @private
+   */
+  _pruneExpired(now) {
+    for (const [k, entry] of this._store.entries()) {
+      if (entry.expiresAt <= now) {
+        this._store.delete(k);
+      }
+    }
+  }
+
+  get(key) {
+    const entry = this._store.get(key);
+    if (!entry) return undefined;
+    if (entry.expiresAt <= Date.now()) {
+      this._store.delete(key);
+      return undefined;
+    }
+    return entry.value;
+  }
+
+  set(key, value) {
+    const now = Date.now();
+    if (this._store.has(key)) {
+      this._store.delete(key);
+    }
+    this._pruneExpired(now);
+    while (this._store.size >= this.maxEntries) {
+      const oldestKey = this._store.keys().next().value;
+      if (oldestKey === undefined) break;
+      this._store.delete(oldestKey);
+    }
+    this._store.set(key, { value, expiresAt: now + this.ttlMs });
+  }
+
+  del(key) {
+    this._store.delete(key);
+  }
+
+  flushAll() {
+    this._store.clear();
+  }
+}
 
 function defaultLoadBaileys() {
   return require('@whiskeysockets/baileys');
@@ -84,10 +256,29 @@ class WhatsAppBaileysAdapter extends ChannelAdapter {
     this.maxConsecutiveFailures = Number.isInteger(options.maxConsecutiveFailures)
       ? options.maxConsecutiveFailures
       : DEFAULT_MAX_CONSECUTIVE_FAILURES;
+    this.maxCorruptedResets = Math.max(
+      1,
+      Number(options.maxCorruptedResets ?? process.env.WA_MAX_CORRUPTED_RESETS) ||
+        DEFAULT_MAX_CORRUPTED_RESETS
+    );
+    this.corruptedResetWindowMs = Math.max(
+      1_000,
+      Number(options.corruptedResetWindowMs) || DEFAULT_CORRUPTED_RESET_WINDOW_MS
+    );
+    this.corruptedRetryBackoffMs =
+      options.corruptedRetryBackoffMs !== undefined &&
+      Number.isFinite(Number(options.corruptedRetryBackoffMs))
+        ? Math.max(0, Number(options.corruptedRetryBackoffMs))
+        : DEFAULT_CORRUPTED_RETRY_BACKOFF_MS;
     this.onQrUpdate = options.onQrUpdate || null;
     this.onConnectionChange = options.onConnectionChange || null;
     this.onSessionSuperseded = options.onSessionSuperseded || null;
     this.logger = options.logger || console;
+    this.enableLibsignalLogThrottle =
+      options.enableLibsignalLogThrottle ??
+      (process.env.NODE_ENV !== 'test' && process.env.WA_SUPPRESS_LIBSIGNAL_NOISE !== 'false');
+    this.libsignalThrottleMs = Math.max(50, Number(options.libsignalThrottleMs) || 30_000);
+    this._ownsLibsignalFilter = false;
 
     /** @type {Map<string, Record<string, any>>} */
     this._sessions = new Map();
@@ -110,6 +301,9 @@ class WhatsAppBaileysAdapter extends ChannelAdapter {
         lastRawQr: null,
         retryCount: 0,
         reconnectAttempts: 0,
+        corruptedResetCount: 0,
+        lastCorruptedResetAt: 0,
+        retryCache: null,
         isInitializing: false,
         isPairingReset: false,
         phoneNumber: null,
@@ -196,6 +390,58 @@ class WhatsAppBaileysAdapter extends ChannelAdapter {
       }
       st.sock = null;
     }
+    try {
+      st.retryCache?.flushAll();
+    } catch {
+      // Ignore retry cache cleanup errors.
+    }
+    st.retryCache = null;
+  }
+
+  /**
+   * Creates a silent Baileys ILogger with throttled error/fatal summaries.
+   * @param {string} sessionKey
+   * @private
+   */
+  _createBaileysLogger(sessionKey) {
+    const adapterLogger = this.logger;
+    let lastReportAt = 0;
+    let suppressed = 0;
+
+    const reportThrottled = (lvl, args) => {
+      const now = Date.now();
+      if (now - lastReportAt >= DEFAULT_LOGGER_THROTTLE_MS) {
+        const suffix = suppressed > 0 ? ` (suppressed ${suppressed} previous messages)` : '';
+        suppressed = 0;
+        lastReportAt = now;
+        const firstStr = args.find((a) => typeof a === 'string');
+        const firstObj = args.find((a) => a && typeof a === 'object');
+        const summary = firstStr || firstObj?.msg || firstObj?.message || lvl;
+        adapterLogger.warn?.(
+          `[WA:${sessionKey}] baileys ${lvl}: ${String(summary).slice(0, 180)}${suffix}`
+        );
+      } else {
+        suppressed += 1;
+      }
+    };
+
+    const logger = {
+      level: 'silent',
+      trace() {},
+      debug() {},
+      info() {},
+      warn() {},
+      error(...args) {
+        reportThrottled('error', args);
+      },
+      fatal(...args) {
+        reportThrottled('fatal', args);
+      },
+      child() {
+        return logger;
+      },
+    };
+    return logger;
   }
 
   /**
@@ -227,6 +473,11 @@ class WhatsAppBaileysAdapter extends ChannelAdapter {
       st.reconnectAttempts = 0;
     }
 
+    if (this.enableLibsignalLogThrottle && !this._ownsLibsignalFilter) {
+      acquireLibsignalFilter(this.libsignalThrottleMs);
+      this._ownsLibsignalFilter = true;
+    }
+
     st.isInitializing = true;
     st.lastEventTime = Date.now();
     const authDir = this._resolveAuthDir(sessionKey);
@@ -236,6 +487,8 @@ class WhatsAppBaileysAdapter extends ChannelAdapter {
     try {
       // Teardown any stale socket & listeners before creating a fresh socket
       this._teardownSocket(st);
+      const retryCache = new BoundedRetryCache();
+      st.retryCache = retryCache;
 
       const baileys = this.baileysLoader();
       const {
@@ -268,6 +521,10 @@ class WhatsAppBaileysAdapter extends ChannelAdapter {
       const sock = makeWASocket({
         auth: state,
         version: waVersion,
+        logger: this._createBaileysLogger(sessionKey),
+        msgRetryCounterCache: retryCache,
+        maxMsgRetryCount: 3,
+        retryRequestDelayMs: 2500,
         printQRInTerminal: false,
         syncFullHistory: false,
         shouldSyncHistoryMessage: () => false,
@@ -477,6 +734,8 @@ class WhatsAppBaileysAdapter extends ChannelAdapter {
       st.stabilityTimer = setTimeout(() => {
         st.reconnectAttempts = 0;
         st.retryCount = 0;
+        st.corruptedResetCount = 0;
+        st.lastCorruptedResetAt = 0;
       }, this.stabilityResetMs);
       if (typeof st.stabilityTimer.unref === 'function') {
         st.stabilityTimer.unref();
@@ -539,9 +798,39 @@ class WhatsAppBaileysAdapter extends ChannelAdapter {
       }
 
       if (isCorruptedSession) {
+        const now = Date.now();
+        if (
+          st.lastCorruptedResetAt > 0 &&
+          now - st.lastCorruptedResetAt > this.corruptedResetWindowMs
+        ) {
+          st.corruptedResetCount = 0;
+        }
+
+        if (st.corruptedResetCount >= this.maxCorruptedResets) {
+          this.logger.warn?.(
+            `[WA:${st.sessionKey}] corrupted session reset limit reached (${st.corruptedResetCount}/${this.maxCorruptedResets}); parking in STANDBY for manual QR re-pairing.`
+          );
+          st.status = 'STANDBY';
+          st.isInitializing = false;
+          st.lastQrBase64 = null;
+          st.lastRawQr = null;
+          this.onConnectionChange?.({
+            sessionKey: st.sessionKey,
+            status: 'STANDBY',
+            reason: 'CORRUPTED_SESSION_MAX_RESETS',
+          });
+          return;
+        }
+
+        st.corruptedResetCount += 1;
+        st.lastCorruptedResetAt = now;
         this._purgeAuthCredentials(authDir);
-        st.retryCount = 0;
-        st.reconnectAttempts = 0;
+        const isFirstReset = st.corruptedResetCount === 1;
+        if (isFirstReset) {
+          st.retryCount = 0;
+          st.reconnectAttempts = 0;
+        }
+        const delayMs = isFirstReset ? 2000 : this.corruptedRetryBackoffMs;
         st.lastQrBase64 = null;
         st.lastRawQr = null;
         st.isInitializing = false;
@@ -560,7 +849,7 @@ class WhatsAppBaileysAdapter extends ChannelAdapter {
               this.logger.warn?.(`[WA:${st.sessionKey}] corrupted session restart failed:`, err?.message);
             });
           }
-        }, 2000);
+        }, delayMs);
         if (typeof st.reconnectTimer.unref === 'function') {
           st.reconnectTimer.unref();
         }
@@ -682,6 +971,8 @@ class WhatsAppBaileysAdapter extends ChannelAdapter {
     st.status = 'DISCONNECTED';
     st.retryCount = 0;
     st.reconnectAttempts = 0;
+    st.corruptedResetCount = 0;
+    st.lastCorruptedResetAt = 0;
     st.lastRawQr = null;
     st.lastQrBase64 = null;
     st.phoneNumber = null;
@@ -778,6 +1069,7 @@ class WhatsAppBaileysAdapter extends ChannelAdapter {
         lastEventTime: null,
         reconnectAttempts: 0,
         retryCount: 0,
+        corruptedResetCount: 0,
         isInitializing: false,
         isPairingReset: false,
         hasQr: false,
@@ -792,6 +1084,7 @@ class WhatsAppBaileysAdapter extends ChannelAdapter {
       lastEventTime: st.lastEventTime || null,
       reconnectAttempts: st.reconnectAttempts,
       retryCount: st.retryCount,
+      corruptedResetCount: st.corruptedResetCount || 0,
       isInitializing: st.isInitializing,
       isPairingReset: Boolean(st.isPairingReset),
       hasQr: Boolean(st.lastQrBase64),
@@ -925,10 +1218,17 @@ class WhatsAppBaileysAdapter extends ChannelAdapter {
    * Disconnects all active sessions cleanly for LifecycleManager shutdown.
    */
   async close() {
-    for (const sessionKey of Array.from(this._sessions.keys())) {
-      await this.disconnect(sessionKey);
+    try {
+      for (const sessionKey of Array.from(this._sessions.keys())) {
+        await this.disconnect(sessionKey);
+      }
+      this._sessions.clear();
+    } finally {
+      if (this._ownsLibsignalFilter) {
+        this._ownsLibsignalFilter = false;
+        releaseLibsignalFilter();
+      }
     }
-    this._sessions.clear();
   }
 }
 
