@@ -69,6 +69,7 @@ async function createE2EFixture(options = {}) {
     dbManager,
     appointmentRepository,
     partnerRepository,
+    nowFn: options.nowFn,
   });
   const orderService = new OrderService({
     dbManager,
@@ -295,6 +296,7 @@ describe('Layer 5 — Gateway REST, Eventos/Webhooks & Boot E2E', () => {
   test('2. Fluxo E2E de Agendamento: REST catalog -> Baileys mock -> AgentEngine -> GET /appointments + PDF', async () => {
     let step = 0;
     const fx = await createE2EFixture({
+      nowFn: () => new Date('2026-12-03T14:00:00-03:00'),
       llmRouter: {
         circuitBreaker: {},
         async generate() {
@@ -449,6 +451,7 @@ describe('Layer 5 — Gateway REST, Eventos/Webhooks & Boot E2E', () => {
   test('3. Fluxo E2E de Pedido: REST catalog -> Baileys mock -> AgentEngine -> GET /orders/summary com total_cents do SQLite', async () => {
     let step = 0;
     const fx = await createE2EFixture({
+      nowFn: () => new Date('2026-12-03T14:00:00-03:00'),
       llmRouter: {
         circuitBreaker: {},
         async generate() {
@@ -1261,6 +1264,7 @@ describe('Layer 5 — Gateway REST, Eventos/Webhooks & Boot E2E', () => {
   test('10. Novo parceiro nasce com DEFAULT_AGNOSTIC_SALES_PROMPT & POST /specialize-prompt respeita auth, isolamento, validação e não salva antes do PUT', async () => {
     const routerCalls = [];
     const fx = await createE2EFixture({
+      nowFn: () => new Date('2026-12-03T14:00:00-03:00'),
       llmRouter: {
         circuitBreaker: {},
         async generate(params) {
@@ -2386,6 +2390,7 @@ describe('Layer 5 — Gateway REST, Eventos/Webhooks & Boot E2E', () => {
 
     let llmStep = 0;
     const fx = await createE2EFixture({
+      nowFn: () => new Date('2026-12-03T14:00:00-03:00'),
       llmRouter: {
         circuitBreaker: {},
         async generate() {
@@ -2661,6 +2666,239 @@ describe('Layer 5 — Gateway REST, Eventos/Webhooks & Boot E2E', () => {
     } finally {
       clientA?.close();
       clientB?.close();
+      await fx.cleanup();
+    }
+  });
+
+  test('Modo SAC (Onda 1/2): PUT /config faz merge seguro de sacMode/sacFaqText (trim + 3000 chars) sem sobrescrever flags existentes', async () => {
+    const fx = await createE2EFixture();
+    try {
+      const regRes = await fetch(`${fx.baseUrl}/api/v1/auth/register`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          id: 'prt-sac-cfg',
+          email: 'sac@autonmax.local',
+          password: 'Password@123',
+          displayName: 'Loja SAC',
+        }),
+      });
+      assert.equal(regRes.status, 201);
+      const token = (await regRes.json()).data.token;
+      const partnerId = 'prt-sac-cfg';
+
+      fx.partnerRepository.update(partnerId, {
+        featureFlags: {
+          bookings: false,
+          orders: true,
+          voiceStt: false,
+          softPause: true,
+        },
+      });
+      const longFaq = `   ${'A'.repeat(3205)}   `;
+
+      // 1. PUT /config atualiza sacMode + sacFaqText preservando demais flags
+      const putCfg = await fetch(`${fx.baseUrl}/api/v1/partners/${partnerId}/config`, {
+        method: 'PUT',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          sacMode: true,
+          sacFaqText: longFaq,
+        }),
+      });
+      assert.equal(putCfg.status, 200);
+      const cfgData = (await putCfg.json()).data;
+      assert.equal(cfgData.featureFlags.sacMode, true);
+      assert.equal(cfgData.featureFlags.sacFaqText.length, 3000);
+      assert.equal(cfgData.featureFlags.bookings, false);
+      assert.equal(cfgData.featureFlags.orders, true);
+      assert.equal(cfgData.featureFlags.voiceStt, false);
+      assert.equal(cfgData.featureFlags.softPause, true);
+
+      // 2. PUT /features alterna sacMode sem perder sacFaqText
+      const putFeat = await fetch(`${fx.baseUrl}/api/v1/partners/${partnerId}/features`, {
+        method: 'PUT',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ sacMode: false }),
+      });
+      assert.equal(putFeat.status, 200);
+      const featData = (await putFeat.json()).data;
+      assert.equal(featData.sacMode, false);
+      assert.equal(featData.sacFaqText.length, 3000);
+      assert.equal(featData.bookings, false);
+    } finally {
+      await fx.cleanup();
+    }
+  });
+
+  test('Modo SAC (Onda 2/2 E2E): SessionManager enfileira outbox antes de pausar em SAC_UNRESOLVED_ESCALATION e emite SSE', async () => {
+    const fx = await createE2EFixture({
+      llmRouter: {
+        circuitBreaker: {},
+        async generate() {
+          return {
+            ok: true,
+            status: 'SUCCESS',
+            providerUsed: 'mock',
+            model: 'm1',
+            text: 'Vou confirmar com nossa equipe especializada.',
+            toolCalls: [],
+          };
+        },
+      },
+    });
+    let sseClient = null;
+    try {
+      const regRes = await fetch(`${fx.baseUrl}/api/v1/auth/register`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          id: 'prt-sac-e2e',
+          email: 'sac-e2e@autonmax.local',
+          password: 'Password@123',
+          displayName: 'Loja SAC E2E',
+        }),
+      });
+      assert.equal(regRes.status, 201);
+      const token = (await regRes.json()).data.token;
+      const partnerId = 'prt-sac-e2e';
+
+      const putCfg = await fetch(`${fx.baseUrl}/api/v1/partners/${partnerId}/config`, {
+        method: 'PUT',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          sacMode: true,
+          sacFaqText: 'Temos opções sem lactose sob consulta.',
+        }),
+      });
+      assert.equal(putCfg.status, 200);
+
+      const sessRes = await fetch(`${fx.baseUrl}/api/v1/channels/sessions`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ partnerId, lineId: 'default' }),
+      });
+      assert.equal(sessRes.status, 201);
+      fx.baileysAdapter.partnerIdResolver = () => partnerId;
+
+      const sseEvents = [];
+      const origBroadcast = fx.sseManager.broadcast.bind(fx.sseManager);
+      fx.sseManager.broadcast = (evt) => {
+        sseEvents.push(evt);
+        return origBroadcast(evt);
+      };
+
+      const jid = '5511977770001@s.whatsapp.net';
+
+      // Instrument ordering to guarantee pause() happens strictly after enqueueOutbox()
+      const callOrder = [];
+      const origEnqueue = fx.sessionManager.queueRepository.enqueueOutbox.bind(
+        fx.sessionManager.queueRepository
+      );
+      const origPause = fx.sessionManager.pauseController.pause.bind(
+        fx.sessionManager.pauseController
+      );
+      fx.sessionManager.queueRepository.enqueueOutbox = (...args) => {
+        callOrder.push('enqueueOutbox');
+        return origEnqueue(...args);
+      };
+      fx.sessionManager.pauseController.pause = (...args) => {
+        callOrder.push('pause');
+        return origPause(...args);
+      };
+
+      const logLines = [];
+      const origInfo = fx.sessionManager.logger?.info;
+      const origLog = console.log;
+      console.log = (...args) => {
+        logLines.push(args.join(' '));
+        return origLog.apply(console, args);
+      };
+      if (fx.sessionManager.logger && typeof origInfo === 'function') {
+        fx.sessionManager.logger.info = (...args) => {
+          logLines.push(args.join(' '));
+          return origInfo.apply(fx.sessionManager.logger, args);
+        };
+      }
+
+      try {
+        fx.mockSock.ev.emit('messages.upsert', {
+          type: 'notify',
+          messages: [
+            {
+              key: { id: 'wa-sac-esc-1', fromMe: false, remoteJid: jid },
+              pushName: 'Ana',
+              message: { conversation: 'Vocês emitem nota fiscal para evento corporativo?' },
+            },
+          ],
+        });
+        await new Promise((r) => setTimeout(r, 90));
+      } finally {
+        console.log = origLog;
+        if (fx.sessionManager.logger && typeof origInfo === 'function') {
+          fx.sessionManager.logger.info = origInfo;
+        }
+        fx.sessionManager.queueRepository.enqueueOutbox = origEnqueue;
+        fx.sessionManager.pauseController.pause = origPause;
+        fx.sseManager.broadcast = origBroadcast;
+      }
+
+      assert.deepEqual(callOrder, ['enqueueOutbox', 'pause']);
+      assert.ok(
+        logLines.some((l) => l.includes('[AUTO_PAUSE_HUMAN_HANDOFF]') && l.includes('SAC_UNRESOLVED_ESCALATION')),
+        `Expected [AUTO_PAUSE_HUMAN_HANDOFF] SAC_UNRESOLVED_ESCALATION log, got: ${JSON.stringify(logLines)}`
+      );
+
+      const delivered = await fx.outboxWorker.processOnce();
+      assert.equal(delivered.sent, 1);
+      assert.match(
+        fx.sentSockets[fx.sentSockets.length - 1].content.text,
+        /Não encontrei essa informação com segurança nas orientações atuais/
+      );
+
+      const pauseEvt = sseEvents.find(
+        (e) =>
+          e?.eventType === 'conversation.pause_changed' &&
+          e?.payload?.paused === true &&
+          e?.payload?.reason === 'SAC_UNRESOLVED_ESCALATION'
+      );
+      assert.ok(pauseEvt, `Expected conversation.pause_changed SSE event, got: ${JSON.stringify(sseEvents)}`);
+      assert.equal(pauseEvt.partnerId, partnerId);
+
+      const conv = fx.conversationRepository.findByExternalChat(partnerId, 'whatsapp', jid);
+      assert.equal(conv.is_paused, 1);
+      assert.equal(conv.human_requested, 1);
+
+      // Follow-up message stays suppressed by Soft-Pause
+      const sentBefore = fx.sentSockets.length;
+      fx.mockSock.ev.emit('messages.upsert', {
+        type: 'notify',
+        messages: [
+          {
+            key: { id: 'wa-sac-esc-2', fromMe: false, remoteJid: jid },
+            pushName: 'Ana',
+            message: { conversation: 'Tem alguém aí?' },
+          },
+        ],
+      });
+      await new Promise((r) => setTimeout(r, 90));
+      const d2 = await fx.outboxWorker.processOnce();
+      assert.equal(d2.sent, 0);
+      assert.equal(fx.sentSockets.length, sentBefore);
+    } finally {
+      sseClient?.close();
       await fx.cleanup();
     }
   });

@@ -20,9 +20,15 @@ const { AtomicOutputGuard } = require('../core/ai/AtomicOutputGuard');
 const {
   AgentEngine,
   HUMAN_HANDOFF_FIRST_TURN_NOTICE,
+  SAC_HUMAN_OFFER_NOTICE,
+  SAC_UNRESOLVED_ESCALATION_NOTICE,
   extractCurrentUserText,
   detectHumanHandoffRequest,
   buildCustomerHumanHandoffReply,
+  detectOutOfCatalogInquiry,
+  isCatalogReturnMessage,
+  sacFaqCoversInquiry,
+  buildSacContextBlock,
 } = require('../core/ai/AgentEngine');
 const {
   PersonaCompilerService,
@@ -123,7 +129,10 @@ describe('Layer 3 — Motor Agêntico, Trava Atômica (Elo 3) & VoiceAdapter', (
       },
     };
 
-    const fx = createAgentFixture({ llmRouter: mockRouter });
+    const fx = createAgentFixture({
+      llmRouter: mockRouter,
+      nowFn: () => new Date('2026-12-03T14:00:00-03:00'),
+    });
     try {
       const turn = await fx.agent.processTurn({
         partnerId: fx.partner.id,
@@ -191,7 +200,10 @@ describe('Layer 3 — Motor Agêntico, Trava Atômica (Elo 3) & VoiceAdapter', (
       },
     };
 
-    const fx = createAgentFixture({ llmRouter: mockRouter });
+    const fx = createAgentFixture({
+      llmRouter: mockRouter,
+      nowFn: () => new Date('2026-12-03T14:00:00-03:00'),
+    });
     try {
       const turn = await fx.agent.processTurn({
         partnerId: fx.partner.id,
@@ -235,7 +247,10 @@ describe('Layer 3 — Motor Agêntico, Trava Atômica (Elo 3) & VoiceAdapter', (
       },
     };
 
-    const fx = createAgentFixture({ llmRouter: mockRouter });
+    const fx = createAgentFixture({
+      llmRouter: mockRouter,
+      nowFn: () => new Date('2026-12-03T14:00:00-03:00'),
+    });
     try {
       const turn = await fx.agent.processTurn({
         partnerId: fx.partner.id,
@@ -1216,7 +1231,10 @@ describe('Layer 3 — Motor Agêntico, Trava Atômica (Elo 3) & VoiceAdapter', (
     assert.equal(res.charCount, res.compiledPrompt.length);
 
     // 4. Compatibilidade com maxContextTokens (4096) no AgentEngine sem truncar catálogo nem histórico
-    const fx = createAgentFixture({ llmRouter: mockRouter });
+    const fx = createAgentFixture({
+      llmRouter: mockRouter,
+      nowFn: () => new Date('2026-12-03T14:00:00-03:00'),
+    });
     try {
       fx.partnerRepo.update(fx.partner.id, { personalityPrompt: res.compiledPrompt });
       fx.conversationRepo.addMessage({
@@ -1586,6 +1604,193 @@ describe('Layer 3 — Motor Agêntico, Trava Atômica (Elo 3) & VoiceAdapter', (
       assert.equal(turnOff.text.includes(HUMAN_HANDOFF_FIRST_TURN_NOTICE), false);
     } finally {
       spOffFx.dbManager.close();
+    }
+  });
+
+  test('16. Modo SAC (Onda 1/2): ativação na 1ª dúvida fora do catálogo, retorno ao catálogo, escalada SAC e oferta humana a partir da 2ª resposta', async () => {
+    // 16a: Prompts dinâmicos SAC sem FORBIDDEN_PATTERNS nem R$
+    const sacBlock = buildSacContextBlock('Trabalhamos com opções sem lactose sob encomenda.');
+    assert.equal(PromptPin.scanForbidden(sacBlock, 'sac_block').length, 0);
+    assert.equal(PromptPin.scanForbidden(SAC_HUMAN_OFFER_NOTICE, 'sac_offer').length, 0);
+    assert.equal(PromptPin.scanForbidden(SAC_UNRESOLVED_ESCALATION_NOTICE, 'sac_esc').length, 0);
+    assert.equal(/R\$/.test(SAC_HUMAN_OFFER_NOTICE), false);
+    assert.equal(/R\$/.test(SAC_UNRESOLVED_ESCALATION_NOTICE), false);
+
+    // 16b: Helpers determinísticos
+    const sampleCatalog = [{ id: 'prd-pomada-l3', name: 'Pomada Modeladora', short_code: 'P01' }];
+    assert.equal(detectOutOfCatalogInquiry('Vocês têm opção sem lactose?', sampleCatalog), true);
+    assert.equal(detectOutOfCatalogInquiry('Quanto custa a Pomada Modeladora?', sampleCatalog), false);
+    assert.equal(isCatalogReturnMessage('Quero pedir a Pomada Modeladora', sampleCatalog), true);
+    assert.equal(isCatalogReturnMessage('Quero a Pomada Modeladora sem lactose', sampleCatalog), false);
+    assert.equal(sacFaqCoversInquiry('Tem opção sem lactose?', '', sampleCatalog), false);
+    assert.equal(
+      sacFaqCoversInquiry('Tem opção sem lactose?', 'Possuímos opções sem lactose sob consulta.', sampleCatalog),
+      true
+    );
+    assert.equal(
+      sacFaqCoversInquiry('Vocês emitem nota fiscal para evento?', 'Trabalhamos com opções sem lactose.', sampleCatalog),
+      false
+    );
+
+    // (a) Disparo na 1ª dúvida fora do catálogo + injeção [MODO SAC] no mesmo turno
+    // (b) Retorno ao catálogo zerando sac_active
+    const seenPrompts = [];
+    const fx = createAgentFixture({
+      llmRouter: {
+        async generate({ systemPrompt }) {
+          seenPrompts.push(systemPrompt);
+          return {
+            ok: true,
+            status: 'SUCCESS',
+            providerUsed: 'mock',
+            model: 'mock-1',
+            text: 'Temos opções sob consulta na nossa base de orientações.',
+            toolCalls: [],
+          };
+        },
+      },
+    });
+    try {
+      fx.partnerRepo.update(fx.partner.id, {
+        featureFlags: {
+          softPause: true,
+          sacMode: true,
+          sacFaqText: 'Possuímos linha sem lactose e opções para alergia a proteína do leite.',
+        },
+      });
+
+      const firstSacTurn = await fx.agent.processTurn({
+        partnerId: fx.partner.id,
+        conversationId: fx.conversation.id,
+        customerId: fx.customer.id,
+        message: 'Vocês têm versão sem lactose?',
+      });
+      assert.equal(firstSacTurn.ok, true);
+      assert.equal(firstSacTurn.humanHandoff, null);
+      assert.equal(seenPrompts[0].includes('[MODO SAC]'), true);
+      assert.equal(seenPrompts[0].includes('PROIBIDO inventar preços'), true);
+      assert.equal(fx.customerRepo.findById(fx.customer.id).facts.sac_active, true);
+      assert.equal(firstSacTurn.text.includes(HUMAN_HANDOFF_FIRST_TURN_NOTICE), true);
+
+      // (b) Retorno ao catálogo sem insistir em variação fora dele zera sac_active
+      const returnTurn = await fx.agent.processTurn({
+        partnerId: fx.partner.id,
+        conversationId: fx.conversation.id,
+        customerId: fx.customer.id,
+        message: 'Ok, quanto custa a Pomada Modeladora?',
+      });
+      assert.equal(returnTurn.ok, true);
+      assert.equal(returnTurn.humanHandoff, null);
+      assert.equal(fx.customerRepo.findById(fx.customer.id).facts.sac_active, false);
+      assert.equal(seenPrompts[1].includes('[MODO SAC]'), false);
+      // (d) 2ª resposta do Max (assistantTurnCount === 1) anexa oferta humana
+      assert.equal(returnTurn.text.includes(SAC_HUMAN_OFFER_NOTICE), true);
+
+      // 3ª resposta (assistantTurnCount === 2) não repete oferta
+      const turn3 = await fx.agent.processTurn({
+        partnerId: fx.partner.id,
+        conversationId: fx.conversation.id,
+        customerId: fx.customer.id,
+        message: 'Qual o horário de atendimento?',
+      });
+      assert.equal(turn3.ok, true);
+      assert.equal(turn3.text.includes(SAC_HUMAN_OFFER_NOTICE), false);
+
+      // 4ª resposta (assistantTurnCount === 3) anexa oferta humana novamente
+      const turn4 = await fx.agent.processTurn({
+        partnerId: fx.partner.id,
+        conversationId: fx.conversation.id,
+        customerId: fx.customer.id,
+        message: 'Obrigado pelas informações!',
+      });
+      assert.equal(turn4.ok, true);
+      assert.equal(turn4.text.includes(SAC_HUMAN_OFFER_NOTICE), true);
+    } finally {
+      fx.dbManager.close();
+    }
+
+    // (c) Escalada/handoff quando sacFaqText está vazio ou não cobre a dúvida
+    const escFx = createAgentFixture({
+      llmRouter: {
+        async generate() {
+          return {
+            ok: true,
+            status: 'SUCCESS',
+            providerUsed: 'mock',
+            model: 'mock-1',
+            text: 'Vou verificar com a equipe.',
+            toolCalls: [],
+          };
+        },
+      },
+    });
+    try {
+      escFx.partnerRepo.update(escFx.partner.id, {
+        featureFlags: {
+          softPause: true,
+          sacMode: true,
+          sacFaqText: '',
+        },
+      });
+      const escTurn = await escFx.agent.processTurn({
+        partnerId: escFx.partner.id,
+        conversationId: escFx.conversation.id,
+        customerId: escFx.customer.id,
+        message: 'Vocês fazem desconto para atacado e casamento?',
+      });
+      assert.equal(escTurn.ok, true);
+      assert.equal(escTurn.humanHandoff?.triggered, true);
+      assert.equal(escTurn.humanHandoff?.reason, 'SAC_UNRESOLVED_ESCALATION');
+      assert.equal(escTurn.text.includes(SAC_UNRESOLVED_ESCALATION_NOTICE), true);
+      assert.equal(escTurn.text.includes(HUMAN_HANDOFF_FIRST_TURN_NOTICE), false);
+      assert.equal(escTurn.text.includes(SAC_HUMAN_OFFER_NOTICE), false);
+    } finally {
+      escFx.dbManager.close();
+    }
+
+    // (d) softPause: false suprime tanto escalada SAC quanto oferta humana a partir da 2ª resposta
+    const offFx = createAgentFixture({
+      llmRouter: {
+        async generate() {
+          return {
+            ok: true,
+            status: 'SUCCESS',
+            providerUsed: 'mock',
+            model: 'mock-1',
+            text: 'Posso ajudar com seu pedido.',
+            toolCalls: [],
+          };
+        },
+      },
+    });
+    try {
+      offFx.partnerRepo.update(offFx.partner.id, {
+        featureFlags: {
+          softPause: false,
+          sacMode: true,
+          sacFaqText: '',
+        },
+      });
+      const t1 = await offFx.agent.processTurn({
+        partnerId: offFx.partner.id,
+        conversationId: offFx.conversation.id,
+        customerId: offFx.customer.id,
+        message: 'Vocês emitem nota fiscal para evento?',
+      });
+      assert.equal(t1.ok, true);
+      assert.equal(t1.humanHandoff, null);
+      assert.equal(t1.text.includes(SAC_UNRESOLVED_ESCALATION_NOTICE), false);
+
+      const t2 = await offFx.agent.processTurn({
+        partnerId: offFx.partner.id,
+        conversationId: offFx.conversation.id,
+        customerId: offFx.customer.id,
+        message: 'Ok, obrigado!',
+      });
+      assert.equal(t2.ok, true);
+      assert.equal(t2.text.includes(SAC_HUMAN_OFFER_NOTICE), false);
+    } finally {
+      offFx.dbManager.close();
     }
   });
 });

@@ -29,7 +29,150 @@ const HYBRID_OFFERING_NOTICE =
   'Oferecemos produtos e serviços — sobre qual dos dois deseja informações?';
 const HUMAN_HANDOFF_FIRST_TURN_NOTICE =
   'Durante o atendimento, caso necessite falar com um atendente humano, basta dizer "atendimento humano" que alguém da nossa equipe assume a conversa.';
+const SAC_HUMAN_OFFER_NOTICE =
+  'Se preferir falar com um atendente humano a qualquer momento, basta dizer "atendimento humano".';
+const SAC_UNRESOLVED_ESCALATION_NOTICE =
+  'Não encontrei essa informação com segurança nas orientações atuais. Encaminhei seu atendimento para nossa equipe humana confirmar com você por aqui — a partir de agora, o assistente automático ficará pausado.';
 const PAUSED_CONTEXT_HEADER = 'CONTEXTO ENQUANTO O ATENDIMENTO ESTAVA PAUSADO';
+
+const SAC_STOPWORDS = new Set([
+  'para', 'como', 'qual', 'quais', 'voces', 'voce', 'temos', 'tenho', 'pode', 'podem',
+  'queria', 'quero', 'gostaria', 'preciso', 'sobre', 'essa', 'esse', 'isso', 'aqui',
+  'mais', 'menos', 'muito', 'muita', 'esta', 'este', 'algo', 'algum', 'alguma',
+  'fazer', 'fazem', 'vende', 'vendem', 'trabalha', 'trabalham', 'opcao', 'opcoes',
+  'valor', 'preco', 'precos', 'custa', 'custam', 'quanto', 'disponivel', 'disponiveis',
+  'loja', 'produto', 'produtos', 'servico', 'servicos', 'pedido', 'hoje', 'amanha',
+]);
+
+const OUT_OF_CATALOG_PATTERNS = Object.freeze([
+  /\b(?:sem|zero)\s+(?:lactose|acucar|gluten|conservante|corante|aditivos?)\b/,
+  /\b(?:vegan[oa]s?|vegetarian[oa]s?|diet|light|alergic[oa]s?|intoleran(?:te|cia)|alergenicos?|ingredientes?)\b/,
+  /\b(?:trocar|substituir|substituicao|combinar|combinacao|metade\s+e\s+metade|personaliz(?:ar|ad[oa]|acao)|sob\s+encomenda|encomenda\s+especial)\b/,
+  /\b(?:montar\s+(?:um\s+)?kit|kit\s+personalizado|sabor\s+diferente|outr[oa]\s+(?:cor|tamanho|sabor|modelo)|tamanho\s+especial|variac(?:ao|oes))\b/,
+  /\b(?:fora\s+do\s+(?:cardapio|catalogo)|nao\s+(?:esta|tem)\s+no\s+(?:cardapio|catalogo))\b/,
+  /\b(?:atacado|desconto\s+para\s+(?:atacado|evento|festa|empresa)|evento|casamento|corporativo|prazo\s+especial|nota\s+fiscal|faturamento|boleto|outra\s+cidade|frete\s+para)\b/,
+]);
+
+function tokenizeMeaningfulPt(text) {
+  return stripAccents(text)
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .split(/\s+/)
+    .filter((tok) => tok.length >= 4 && !SAC_STOPWORDS.has(tok));
+}
+
+/**
+ * Detects whether the customer asks about a variation, combination, or condition
+ * not directly covered as a standard catalog lookup.
+ * @param {string} text
+ * @param {Array<Record<string, any>>} [_catalogItems=[]]
+ * @returns {boolean}
+ */
+function detectOutOfCatalogInquiry(text, _catalogItems = []) {
+  const norm = stripAccents(text).replace(/\s+/g, ' ').trim();
+  if (!norm) return false;
+  return OUT_OF_CATALOG_PATTERNS.some((re) => re.test(norm));
+}
+
+/**
+ * Detects whether the customer returned to a standard catalog item/order inquiry
+ * without insisting on out-of-catalog variations/conditions.
+ * @param {string} text
+ * @param {Array<Record<string, any>>} [catalogItems=[]]
+ * @returns {boolean}
+ */
+function isCatalogReturnMessage(text, catalogItems = []) {
+  const norm = stripAccents(text).replace(/\s+/g, ' ').trim();
+  if (!norm) return false;
+  if (detectOutOfCatalogInquiry(norm, catalogItems)) return false;
+
+  if (/\b(?:catalogo|cardapio|vitrine|quanto\s+custa|qual\s+(?:o\s+)?preco|valor\s+d[eoa]|quero\s+(?:comprar|pedir|agendar)|ver\s+(?:produtos|servicos))\b/.test(norm)) {
+    return true;
+  }
+
+  for (const item of catalogItems) {
+    if (!item) continue;
+    if (item.short_code) {
+      const code = stripAccents(String(item.short_code)).trim();
+      if (code && new RegExp(`(?:\\[#${code}\\]|\\b${code}\\b)`).test(norm)) {
+        return true;
+      }
+    }
+    if (item.name) {
+      const itemNorm = stripAccents(String(item.name)).trim();
+      if (itemNorm.length >= 3 && norm.includes(itemNorm)) {
+        return true;
+      }
+    }
+  }
+
+  return false;
+}
+
+/**
+ * Checks lexically whether `sacFaqText` covers an out-of-catalog inquiry.
+ * Returns false immediately when `sacFaqText` is empty.
+ * @param {string} text
+ * @param {string} sacFaqText
+ * @param {Array<Record<string, any>>} [catalogItems=[]]
+ * @returns {boolean}
+ */
+function sacFaqCoversInquiry(text, sacFaqText, catalogItems = []) {
+  const faqClean = String(sacFaqText || '').trim();
+  if (!faqClean) return false;
+
+  const faqTokens = tokenizeMeaningfulPt(faqClean);
+  if (faqTokens.length === 0) return false;
+
+  const catalogTokens = new Set();
+  for (const item of catalogItems) {
+    for (const tok of tokenizeMeaningfulPt(item?.name || '')) {
+      catalogTokens.add(tok);
+    }
+  }
+
+  const queryTokensAll = tokenizeMeaningfulPt(text);
+  const specificTokens = queryTokensAll.filter((tok) => !catalogTokens.has(tok));
+  const targetTokens = specificTokens.length > 0 ? specificTokens : queryTokensAll;
+  if (targetTokens.length === 0) return false;
+
+  const matchesFaq = (qTok) =>
+    faqTokens.some((fTok) => {
+      if (fTok === qTok) return true;
+      if (qTok.length >= 5 && fTok.length >= 5) {
+        return fTok.startsWith(qTok.slice(0, 5)) || qTok.startsWith(fTok.slice(0, 5));
+      }
+      return false;
+    });
+
+  return targetTokens.some(matchesFaq);
+}
+
+/**
+ * Builds the dynamic `[MODO SAC]` system prompt section without forbidden patterns or prices.
+ * @param {string} sacFaqText
+ * @returns {string}
+ */
+function buildSacContextBlock(sacFaqText) {
+  const faqClean = String(sacFaqText || '').trim();
+  const header = [
+    '[MODO SAC]',
+    'O cliente perguntou sobre variação, combinação ou condição fora do catálogo padrão.',
+    'Priorize o catálogo oficial e as ferramentas para itens e preços.',
+    'PROIBIDO inventar preços ou citar valores monetários fora da whitelist oficial do catálogo/ferramentas.',
+  ];
+  if (faqClean) {
+    header.push(
+      'Base de orientações SAC do estabelecimento (use somente o que estiver explícito abaixo):',
+      faqClean,
+      'Se a base acima não cobrir a dúvida do cliente, informe com transparência que encaminhará a conversa para a equipe humana confirmar.'
+    );
+  } else {
+    header.push(
+      'Não há base de FAQ SAC cadastrada para este estabelecimento. Não invente respostas sobre variações ou condições fora do catálogo e encaminhe para a equipe humana confirmar.'
+    );
+  }
+  return header.join('\n');
+}
 
 const CHECKOUT_REJECTION_CODES = new Set([
   'MISSING_CHECKOUT_FIELDS',
@@ -891,6 +1034,20 @@ class AgentEngine {
       'Use só ano e datas ISO acima.',
     ].join('\n');
 
+    const sacModeEnabled = Boolean(partner?.feature_flags?.sacMode);
+    const sacFaqText = String(partner?.feature_flags?.sacFaqText || '').trim();
+    const currentTextForSac = extractCurrentUserText(currentUserMessage);
+    const isOutOfCatalogInquiry =
+      sacModeEnabled && detectOutOfCatalogInquiry(currentTextForSac, catalogItems);
+    const isCatalogReturn =
+      sacModeEnabled &&
+      !isOutOfCatalogInquiry &&
+      isCatalogReturnMessage(currentTextForSac, catalogItems);
+    const customerSacActive = Boolean(customer?.facts?.sac_active);
+    const effectiveSacActive =
+      sacModeEnabled && (isOutOfCatalogInquiry || (customerSacActive && !isCatalogReturn));
+    const sacContextBlock = effectiveSacActive ? buildSacContextBlock(sacFaqText) : '';
+
     const partnerSections = [
       basePrompt,
       calendarBlock,
@@ -915,6 +1072,7 @@ class AgentEngine {
       customer && customer.facts && Object.keys(customer.facts).length > 0
         ? `[FATOS DO CLIENTE]\n${JSON.stringify(customer.facts)}`
         : '',
+      sacContextBlock,
       offeringDirective,
       checkoutRulesBlock,
       originContextBlock,
@@ -971,6 +1129,13 @@ class AgentEngine {
       storefrontUrl,
       parsedStorefront,
       detectedOrigin,
+      sacState: {
+        sacModeEnabled,
+        sacFaqText,
+        isOutOfCatalogInquiry,
+        isCatalogReturn,
+        sacActive: effectiveSacActive,
+      },
       tokensEstimated: systemTokens + usedHistoryTokens + userMsgTokens,
     };
   }
@@ -1315,7 +1480,37 @@ class AgentEngine {
     });
 
     const softPauseEnabled = context?.partner?.feature_flags?.softPause !== false;
+    const sacState = context?.sacState || {
+      sacModeEnabled: false,
+      sacFaqText: '',
+      isOutOfCatalogInquiry: false,
+      isCatalogReturn: false,
+      sacActive: false,
+    };
     const currentUserText = extractCurrentUserText(inspection.sanitized, rawUserMessage);
+
+    // 2c. Persist SAC state in customers.facts_json.sac_active on first out-of-catalog inquiry
+    // or clear it when the customer returns to standard catalog browsing.
+    if (sacState.sacModeEnabled && customerId && context.customer) {
+      try {
+        if (sacState.isOutOfCatalogInquiry && !context.customer.facts?.sac_active) {
+          context.customer = this.customerService.recordInteraction(
+            partnerId,
+            customerId,
+            { factsPatch: { sac_active: true } }
+          );
+        } else if (sacState.isCatalogReturn && context.customer.facts?.sac_active) {
+          context.customer = this.customerService.recordInteraction(
+            partnerId,
+            customerId,
+            { factsPatch: { sac_active: false } }
+          );
+        }
+      } catch {
+        // Non-fatal if customer facts cannot be updated
+      }
+    }
+
     if (softPauseEnabled && detectHumanHandoffRequest(currentUserText)) {
       const hoursStatus = this.storeHoursService
         ? this.storeHoursService.evaluateNow(context.partner, context.storefrontConfig)
@@ -1658,6 +1853,26 @@ class AgentEngine {
     }
 
     if (
+      sacState.sacModeEnabled &&
+      sacState.isOutOfCatalogInquiry &&
+      !orderCommit &&
+      !humanHandoff?.triggered &&
+      softPauseEnabled &&
+      !sacFaqCoversInquiry(currentUserText, sacState.sacFaqText, context.catalogItems)
+    ) {
+      finalReplyText = finalReplyText
+        ? `${finalReplyText}\n\n${SAC_UNRESOLVED_ESCALATION_NOTICE}`
+        : SAC_UNRESOLVED_ESCALATION_NOTICE;
+      humanHandoff = {
+        triggered: true,
+        reason: 'SAC_UNRESOLVED_ESCALATION',
+        orderId: null,
+        deliveryType: null,
+        afterHours: false,
+      };
+    }
+
+    if (
       context.assistantTurnCount === 0 &&
       softPauseEnabled &&
       !humanHandoff?.triggered &&
@@ -1666,6 +1881,18 @@ class AgentEngine {
       finalReplyText = finalReplyText
         ? `${finalReplyText}\n\n${HUMAN_HANDOFF_FIRST_TURN_NOTICE}`
         : HUMAN_HANDOFF_FIRST_TURN_NOTICE;
+    } else if (
+      sacState.sacModeEnabled &&
+      softPauseEnabled &&
+      !humanHandoff?.triggered &&
+      context.assistantTurnCount >= 1 &&
+      context.assistantTurnCount % 2 === 1 &&
+      !finalReplyText.includes(HUMAN_HANDOFF_FIRST_TURN_NOTICE) &&
+      !finalReplyText.includes(SAC_HUMAN_OFFER_NOTICE)
+    ) {
+      finalReplyText = finalReplyText
+        ? `${finalReplyText}\n\n${SAC_HUMAN_OFFER_NOTICE}`
+        : SAC_HUMAN_OFFER_NOTICE;
     }
 
     // 6. Persist OUTBOUND assistant message in SQLite
@@ -1716,8 +1943,14 @@ AgentEngine.buildPostSaleHandoffNotice = buildPostSaleHandoffNotice;
 AgentEngine.buildCustomerHumanHandoffReply = buildCustomerHumanHandoffReply;
 AgentEngine.extractCurrentUserText = extractCurrentUserText;
 AgentEngine.detectHumanHandoffRequest = detectHumanHandoffRequest;
+AgentEngine.detectOutOfCatalogInquiry = detectOutOfCatalogInquiry;
+AgentEngine.isCatalogReturnMessage = isCatalogReturnMessage;
+AgentEngine.sacFaqCoversInquiry = sacFaqCoversInquiry;
+AgentEngine.buildSacContextBlock = buildSacContextBlock;
 AgentEngine.HYBRID_OFFERING_NOTICE = HYBRID_OFFERING_NOTICE;
 AgentEngine.HUMAN_HANDOFF_FIRST_TURN_NOTICE = HUMAN_HANDOFF_FIRST_TURN_NOTICE;
+AgentEngine.SAC_HUMAN_OFFER_NOTICE = SAC_HUMAN_OFFER_NOTICE;
+AgentEngine.SAC_UNRESOLVED_ESCALATION_NOTICE = SAC_UNRESOLVED_ESCALATION_NOTICE;
 
 module.exports = {
   AgentEngine,
@@ -1725,6 +1958,8 @@ module.exports = {
   DEFAULT_MAX_CONTEXT_TOKENS,
   HYBRID_OFFERING_NOTICE,
   HUMAN_HANDOFF_FIRST_TURN_NOTICE,
+  SAC_HUMAN_OFFER_NOTICE,
+  SAC_UNRESOLVED_ESCALATION_NOTICE,
   analyzeCatalogOfferings,
   parseStorefrontMessage,
   classifyConversationOrigin,
@@ -1733,5 +1968,9 @@ module.exports = {
   buildCustomerHumanHandoffReply,
   extractCurrentUserText,
   detectHumanHandoffRequest,
+  detectOutOfCatalogInquiry,
+  isCatalogReturnMessage,
+  sacFaqCoversInquiry,
+  buildSacContextBlock,
   estimateTokens,
 };

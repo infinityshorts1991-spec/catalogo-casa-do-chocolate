@@ -1,6 +1,10 @@
 'use strict';
 
 const { PersonaCompilerService } = require('../../ai/PersonaCompilerService');
+const {
+  normalizeFeatureFlags,
+  normalizeSacFaqText,
+} = require('../../storage/repositories/PartnerRepository');
 
 /**
  * Registers partner configuration routes (`GET/PUT /api/v1/partners/:partnerId/config`)
@@ -100,6 +104,31 @@ function createPartnerRoutes(deps) {
               ? body.activeStatus === 'ACTIVE'
               : body.isActive,
         };
+
+        if (
+          body.featureFlags !== undefined ||
+          body.feature_flags !== undefined ||
+          body.sacMode !== undefined ||
+          body.sacFaqText !== undefined
+        ) {
+          const incomingFlags =
+            body.featureFlags && typeof body.featureFlags === 'object' && !Array.isArray(body.featureFlags)
+              ? body.featureFlags
+              : body.feature_flags && typeof body.feature_flags === 'object' && !Array.isArray(body.feature_flags)
+                ? body.feature_flags
+                : {};
+          const mergedFlags = {
+            ...(existing.feature_flags || {}),
+            ...incomingFlags,
+          };
+          if (body.sacMode !== undefined) {
+            mergedFlags.sacMode = Boolean(body.sacMode);
+          }
+          if (body.sacFaqText !== undefined) {
+            mergedFlags.sacFaqText = normalizeSacFaqText(body.sacFaqText);
+          }
+          patch.featureFlags = normalizeFeatureFlags(mergedFlags);
+        }
 
         if (Array.isArray(patch.pdfFiles) && patch.pdfFiles.length > 5) {
           return sendError(400, 'VALIDATION_ERROR', 'Máximo de 5 PDFs permitidos.');

@@ -1034,6 +1034,16 @@ function initBrowserApp() {
     if (diffEl) {
       state.specializeDifferentiators = diffEl.value || '';
     }
+    const sacModeEl = root.querySelector('[data-sac-field="sacMode"]');
+    const sacFaqEl = root.querySelector('[data-sac-field="sacFaqText"]');
+    if (sacModeEl || sacFaqEl) {
+      const currentFlags = {
+        ...(state.partner.featureFlags || state.partner.feature_flags || {}),
+      };
+      if (sacModeEl) currentFlags.sacMode = Boolean(sacModeEl.checked);
+      if (sacFaqEl) currentFlags.sacFaqText = String(sacFaqEl.value || '').slice(0, 3000);
+      state.partner.featureFlags = currentFlags;
+    }
   }
 
   function collectPmeFieldsFromDom() {
@@ -1049,6 +1059,14 @@ function initBrowserApp() {
         weekly,
         notes: typeof patch.workingHours === 'string' ? patch.workingHours : '',
       };
+    }
+    const sacModeEl = root.querySelector('[data-sac-field="sacMode"]');
+    const sacFaqEl = root.querySelector('[data-sac-field="sacFaqText"]');
+    if (sacModeEl) {
+      patch.sacMode = Boolean(sacModeEl.checked);
+    }
+    if (sacFaqEl) {
+      patch.sacFaqText = String(sacFaqEl.value || '').trim().slice(0, 3000);
     }
     const activeToggle = root.querySelector('[data-action="toggle-partner-active"]');
     const isActive = activeToggle
@@ -1155,6 +1173,13 @@ function initBrowserApp() {
   }
 
   root.addEventListener('input', (ev) => {
+    if (ev.target?.matches?.('[data-sac-field="sacFaqText"]')) {
+      const len = Math.min(3000, String(ev.target.value || '').length);
+      const counter = root.querySelector('[data-sac-faq-counter]');
+      if (counter) counter.textContent = `${len}/3000`;
+      state.hasDirtyForm = true;
+      return;
+    }
     if (ev.target?.matches?.('[data-specialize-field="differentiators"]')) {
       state.specializeDifferentiators = ev.target.value || '';
       state.hasDirtyForm = true;
@@ -1190,6 +1215,14 @@ function initBrowserApp() {
   });
 
   root.addEventListener('change', async (ev) => {
+    if (ev.target?.matches?.('[data-sac-field="sacMode"]')) {
+      state.hasDirtyForm = true;
+      const enabled = Boolean(ev.target.checked);
+      const labelEl = root.querySelector('[data-sac-mode-label]');
+      if (labelEl) labelEl.textContent = enabled ? 'Ativo' : 'Desativado';
+      syncPmeFieldsIntoState();
+      return;
+    }
     if (ev.target?.matches?.('[data-wh-field], [data-wh-use-weekly]')) {
       state.hasDirtyForm = true;
     }

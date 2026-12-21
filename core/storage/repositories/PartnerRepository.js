@@ -3,6 +3,8 @@
 const crypto = require('node:crypto');
 const { DatabaseManager } = require('../DatabaseManager');
 
+const MAX_SAC_FAQ_LENGTH = 3000;
+
 const DEFAULT_FEATURE_FLAGS = Object.freeze({
   bookings: true,
   orders: true,
@@ -12,7 +14,40 @@ const DEFAULT_FEATURE_FLAGS = Object.freeze({
   webhooks: false,
   softPause: true,
   ownerCommands: true,
+  sacMode: false,
+  sacFaqText: '',
 });
+
+/**
+ * Normalizes optional SAC FAQ text (trimmed, capped at 3000 chars, default '').
+ * @param {unknown} raw
+ * @returns {string}
+ */
+function normalizeSacFaqText(raw) {
+  if (raw === null || raw === undefined) return '';
+  return String(raw).trim().slice(0, MAX_SAC_FAQ_LENGTH);
+}
+
+/**
+ * Merges feature flags with defaults and normalizes SAC fields.
+ * @param {unknown} raw
+ * @returns {Record<string, any>}
+ */
+function normalizeFeatureFlags(raw) {
+  const parsed =
+    typeof raw === 'string'
+      ? DatabaseManager.parseJson(raw, {})
+      : raw && typeof raw === 'object' && !Array.isArray(raw)
+        ? raw
+        : {};
+  const merged = {
+    ...DEFAULT_FEATURE_FLAGS,
+    ...(parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {}),
+  };
+  merged.sacMode = Boolean(merged.sacMode);
+  merged.sacFaqText = normalizeSacFaqText(merged.sacFaqText);
+  return merged;
+}
 
 function parseTextOrJson(raw, fallback) {
   if (raw === null || raw === undefined || raw === '') {
@@ -58,10 +93,7 @@ function hydratePartner(row) {
     policies: parseTextOrJson(plain.policies_json, null),
     pdf_files: DatabaseManager.parseJson(plain.pdf_files_json, []),
     image_files: DatabaseManager.parseJson(plain.image_files_json, []),
-    feature_flags: DatabaseManager.parseJson(
-      plain.feature_flags_json,
-      { ...DEFAULT_FEATURE_FLAGS }
-    ),
+    feature_flags: normalizeFeatureFlags(plain.feature_flags_json),
   };
 }
 
@@ -128,7 +160,9 @@ class PartnerRepository {
     const ownerJid = data.ownerJid ?? data.owner_jid ?? null;
     const logoDataUrl = data.logoDataUrl ?? data.logo_data_url ?? null;
     const featureFlagsJson = DatabaseManager.stringifyJson(
-      data.featureFlags ?? data.feature_flags ?? data.feature_flags_json ?? DEFAULT_FEATURE_FLAGS,
+      normalizeFeatureFlags(
+        data.featureFlags ?? data.feature_flags ?? data.feature_flags_json ?? DEFAULT_FEATURE_FLAGS
+      ),
       JSON.stringify(DEFAULT_FEATURE_FLAGS)
     );
 
@@ -232,8 +266,8 @@ class PartnerRepository {
       owner_jid: (v) => ['owner_jid', v],
       logoDataUrl: (v) => ['logo_data_url', v],
       logo_data_url: (v) => ['logo_data_url', v],
-      featureFlags: (v) => ['feature_flags_json', DatabaseManager.stringifyJson(v, '{}')],
-      feature_flags_json: (v) => ['feature_flags_json', DatabaseManager.stringifyJson(v, '{}')],
+      featureFlags: (v) => ['feature_flags_json', DatabaseManager.stringifyJson(normalizeFeatureFlags(v), '{}')],
+      feature_flags_json: (v) => ['feature_flags_json', DatabaseManager.stringifyJson(normalizeFeatureFlags(v), '{}')],
     };
 
     const assignments = [];
@@ -393,4 +427,10 @@ class PartnerRepository {
   }
 }
 
-module.exports = { PartnerRepository, DEFAULT_FEATURE_FLAGS };
+module.exports = {
+  PartnerRepository,
+  DEFAULT_FEATURE_FLAGS,
+  MAX_SAC_FAQ_LENGTH,
+  normalizeSacFaqText,
+  normalizeFeatureFlags,
+};

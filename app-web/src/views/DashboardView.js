@@ -250,6 +250,9 @@ class DashboardView {
       ...this.ctx.featureFlags,
       ...(partner.featureFlags || partner.feature_flags || {}),
     };
+    const sacModeEnabled = features.sacMode === true;
+    const sacFaqText = String(features.sacFaqText || '');
+    const sacFaqCount = sacFaqText.length;
     const featureTogglesHtml = Object.entries(FEATURE_LABELS)
       .map(([key, label]) => {
         const checked = features[key] !== false ? 'checked' : '';
@@ -415,6 +418,26 @@ class DashboardView {
       `      <div><h4 style="margin:0 0 4px;">Pedidos Confirmados</h4><p style="margin:0;color:var(--color-text-muted);" data-orders-count="true">Confirmados gravados: <strong>${ordersCount}</strong>${ordersTodayCount > 0 ? ` (${ordersTodayCount} hoje)` : ''}</p></div>`,
       `      <button type="button" class="exec-action-btn primary" data-nav-view="orders">${icon('shopping-cart', { size: 16 })} <span>Abrir Pedidos</span></button>`,
       `    </div>`,
+      `  </div>`,
+      `  <div class="knowledge-card" data-sac-card="true" style="margin-top:16px;">`,
+      `    <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:10px;">`,
+      `      <div style="display:flex;align-items:center;gap:10px;">`,
+      `        <div class="k-icon">${icon('shield', { size: 20 })}</div>`,
+      `        <div>`,
+      `          <h4 style="margin:0;font-family:var(--font-heading);">Modo SAC &amp; Atendimento Especial</h4>`,
+      `          <p style="margin:2px 0 0;font-size:0.84rem;color:var(--color-text-muted);">Quando ativo, o Max prioriza o catálogo, usa as orientações abaixo em dúvidas fora do catálogo e encaminha para humano quando não houver cobertura.</p>`,
+      `        </div>`,
+      `      </div>`,
+      `      <label style="display:inline-flex;align-items:center;gap:8px;cursor:pointer;padding:6px 12px;border-radius:12px;background:var(--surface-input);">`,
+      `        <input type="checkbox" data-sac-field="sacMode" ${sacModeEnabled ? 'checked' : ''} />`,
+      `        <span data-sac-mode-label="true" style="font-size:0.86rem;font-weight:600;color:var(--color-text);">${sacModeEnabled ? 'Ativo' : 'Desativado'}</span>`,
+      `      </label>`,
+      `    </div>`,
+      `    <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:6px;">`,
+      `      <label style="font-size:0.85rem;color:var(--color-text-muted);">Base FAQ SAC (variações, combinações, restrições e condições especiais)</label>`,
+      `      <span data-sac-faq-counter="true" style="font-size:0.8rem;color:var(--color-text-muted);">${sacFaqCount}/3000</span>`,
+      `    </div>`,
+      `    <textarea class="dark-input" rows="4" maxlength="3000" data-sac-field="sacFaqText" placeholder="Ex.: Temos opções sem lactose sob consulta; não realizamos troca de sabor em kits fechados; prazos para eventos são combinados com a equipe...">${escapeHtml(sacFaqText)}</textarea>`,
       `  </div>`,
       saveFeedback
         ? `<p class="auth-feedback ${saveFeedback.ok ? 'success' : 'error'}" data-pme-save-feedback="true" style="margin-top:14px;">${escapeHtml(saveFeedback.message)}</p>`

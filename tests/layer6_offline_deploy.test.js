@@ -1054,4 +1054,46 @@ describe('Layer 6 — Interface Híbrida Offline-First (SPA/PWA + Capacitor) & D
     assert.match(bootstrapSrc, /'refresh-dashboard'/);
     assert.match(bootstrapSrc, /'force-qr'/);
   });
+
+  test('19. Modo SAC (Onda 2/2): DashboardView renderiza card SAC no modo guiado e bootstrap.js sincroniza sacMode/sacFaqText + dist', () => {
+    const { DashboardView } = require('../app-web/src/views/DashboardView');
+    const view = new DashboardView({ uiMode: 'guided', featureFlags: {} });
+    const faqText = 'Temos opções sem lactose sob consulta.';
+    const html = view.render({
+      partner: {
+        displayName: 'Casa do Chocolate',
+        featureFlags: { sacMode: true, sacFaqText: faqText },
+      },
+      catalog: [],
+    });
+
+    assert.match(html, /data-sac-card="true"/);
+    assert.match(html, /Modo SAC &amp; Atendimento Especial/);
+    assert.match(html, /data-sac-field="sacMode"[^>]*checked/);
+    assert.match(html, /data-sac-mode-label="true"[^>]*>Ativo</);
+    assert.match(html, /data-sac-field="sacFaqText"/);
+    assert.match(html, /maxlength="3000"/);
+    assert.match(html, new RegExp(`>${faqText.length}/3000<`));
+    assert.ok(html.includes(faqText));
+
+    const bootstrapSrc = fs.readFileSync(
+      path.join(VNEXT_ROOT, 'app-web/src/bootstrap.js'),
+      'utf8'
+    );
+    assert.match(bootstrapSrc, /data-sac-field="sacMode"/);
+    assert.match(bootstrapSrc, /data-sac-field="sacFaqText"/);
+    assert.match(bootstrapSrc, /data-sac-faq-counter/);
+    assert.match(bootstrapSrc, /data-sac-mode-label/);
+    assert.match(bootstrapSrc, /patch\.sacMode = Boolean/);
+    assert.match(bootstrapSrc, /patch\.sacFaqText = String/);
+
+    // Bundle dist reconstruído contém o card SAC
+    const distDir = path.join(VNEXT_ROOT, 'app-web/dist');
+    const distView = fs.readFileSync(
+      path.join(distDir, 'src/views/DashboardView.js'),
+      'utf8'
+    );
+    assert.match(distView, /data-sac-card="true"/);
+    assert.match(distView, /data-sac-field="sacFaqText"/);
+  });
 });
