@@ -150,18 +150,29 @@ function sacFaqCoversInquiry(text, sacFaqText, catalogItems = []) {
   return targetTokens.some(matchesFaq);
 }
 
+function sanitizeSacFaqForPrompt(rawFaq) {
+  let text = String(rawFaq || '').trim();
+  if (!text) return '';
+  for (const re of PromptPin.FORBIDDEN_PATTERNS) {
+    const globalRe = new RegExp(re.source, re.flags.includes('g') ? re.flags : `${re.flags}g`);
+    text = text.replace(globalRe, '[termo removido]');
+  }
+  return text.replace(/[ \t]{2,}/g, ' ').trim();
+}
+
 /**
  * Builds the dynamic `[MODO SAC]` system prompt section without forbidden patterns or prices.
  * @param {string} sacFaqText
  * @returns {string}
  */
 function buildSacContextBlock(sacFaqText) {
-  const faqClean = String(sacFaqText || '').trim();
+  const faqClean = sanitizeSacFaqForPrompt(sacFaqText);
   const header = [
     '[MODO SAC]',
     'O cliente perguntou sobre variação, combinação ou condição fora do catálogo padrão.',
     'Priorize o catálogo oficial e as ferramentas para itens e preços.',
     'PROIBIDO inventar preços ou citar valores monetários fora da whitelist oficial do catálogo/ferramentas.',
+    'Não repita valores em R$ escritos no texto de apoio fora do catálogo/ferramentas; se a dúvida depender de valor não tabelado, encaminhe para confirmação da equipe humana.',
   ];
   if (faqClean) {
     header.push(

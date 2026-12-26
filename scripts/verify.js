@@ -168,6 +168,7 @@ function runContractTestSuite() {
     'tests/layer9_storefront_checkout.test.js',
     'tests/layer10_redteam_adversarial.test.js',
     'tests/layer11_adherence_promise_vs_delivery.test.js',
+    'tests/layer12_exhaustive_regression.test.js',
   ];
 
   console.log('[verify 4/4] Running Layers 1..11 contract, stress, TOCTOU, storefront, redteam & adherence test suite...');

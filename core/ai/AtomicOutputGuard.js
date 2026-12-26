@@ -33,6 +33,8 @@ const NEGATION_BEFORE_CLAIM_RE = /\b(?:nao|nunca|jamais|ainda\s+nao)\s+(?:vou\s+
  */
 function detectHumanHandoffClaim(text) {
   let normalized = String(text || '')
+    .replace(/[\u200B-\u200F\u2060\uFEFF\u00AD]/g, '')
+    .replace(/\u00A0/g, ' ')
     .normalize('NFD')
     .replace(/[\u0300-\u036f]/g, '')
     .toLowerCase()

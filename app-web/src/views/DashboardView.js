@@ -438,6 +438,7 @@ class DashboardView {
       `      <span data-sac-faq-counter="true" style="font-size:0.8rem;color:var(--color-text-muted);">${sacFaqCount}/3000</span>`,
       `    </div>`,
       `    <textarea class="dark-input" rows="4" maxlength="3000" data-sac-field="sacFaqText" placeholder="Ex.: Temos opções sem lactose sob consulta; não realizamos troca de sabor em kits fechados; prazos para eventos são combinados com a equipe...">${escapeHtml(sacFaqText)}</textarea>`,
+      `    <p style="margin:6px 0 0;font-size:0.8rem;color:var(--color-text-muted);">Evite informar valores em R$ neste campo; preços e taxas fixas ficam no Catálogo.</p>`,
       `  </div>`,
       saveFeedback
         ? `<p class="auth-feedback ${saveFeedback.ok ? 'success' : 'error'}" data-pme-save-feedback="true" style="margin-top:14px;">${escapeHtml(saveFeedback.message)}</p>`
