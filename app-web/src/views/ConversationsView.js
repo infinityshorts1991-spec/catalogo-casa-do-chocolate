@@ -11,6 +11,14 @@ function escapeHtml(value) {
     .replace(/'/g, '&#39;');
 }
 
+function formatLastCustomerPreview(raw, maxLen = 120) {
+  if (typeof raw !== 'string') return '';
+  const clean = raw.replace(/\s+/g, ' ').trim();
+  if (!clean) return '';
+  if (clean.length <= maxLen) return clean;
+  return `${clean.slice(0, maxLen - 1).trimEnd()}…`;
+}
+
 /**
  * ConversationsView (Miolo): Controle de Atendimentos Ativos, histórico de mensagens,
  * Soft-Pause por conversa e resposta manual do operador.
@@ -54,11 +62,16 @@ class ConversationsView {
             const pillText = isPaused ? 'PAUSADO — HUMANO NO CONTROLE' : 'IA ATIVA';
             const chatLabel = escapeHtml(c.external_chat_id || c.id);
             const pausedCount = Array.isArray(c.paused_context) ? c.paused_context.length : 0;
+            const lastCustomerPreview = formatLastCustomerPreview(c.last_customer_message, 120);
+            const lastCustomerHtml = lastCustomerPreview
+              ? `<p data-conv-last-customer="true" style="margin:0;color:var(--color-text-muted);font-size:0.86rem;line-height:1.4;overflow-wrap:anywhere;"><strong>Última do cliente:</strong> ${escapeHtml(lastCustomerPreview)}</p>`
+              : `<p data-conv-last-customer="true" style="margin:0;color:var(--color-text-muted);font-size:0.84rem;font-style:italic;">Sem mensagens do cliente ainda</p>`;
             return `<div class="knowledge-card" style="display:flex;flex-direction:column;gap:10px;margin-bottom:0;">
                       <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
                         <strong>${chatLabel}</strong>
                         <span class="${pillClass}"><span class="indicator-dot"></span><span>${pillText}</span></span>
                       </div>
+                      ${lastCustomerHtml}
                       ${mode === 'advanced' ? `<span style="color:var(--color-text-muted);font-size:0.85rem;">Contexto na pausa: ${pausedCount} msg(s)</span>` : ''}
                       <div style="display:flex;gap:8px;flex-wrap:wrap;">
                         <button type="button" class="exec-action-btn ${isSelected ? 'primary' : ''}" data-conv-select="${escapeHtml(c.id)}" aria-expanded="${isSelected ? 'true' : 'false'}">${icon(isSelected ? 'x' : 'message-square', { size: 15 })} <span>${isSelected ? 'Ocultar Mensagens' : 'Ver Mensagens'}</span></button>

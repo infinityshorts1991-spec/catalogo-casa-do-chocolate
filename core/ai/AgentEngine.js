@@ -42,6 +42,9 @@ const SAC_STOPWORDS = new Set([
   'fazer', 'fazem', 'vende', 'vendem', 'trabalha', 'trabalham', 'opcao', 'opcoes',
   'valor', 'preco', 'precos', 'custa', 'custam', 'quanto', 'disponivel', 'disponiveis',
   'loja', 'produto', 'produtos', 'servico', 'servicos', 'pedido', 'hoje', 'amanha',
+  'consulta', 'versao', 'versoes', 'especial', 'especiais', 'linha', 'linhas',
+  'atendimento', 'equipe', 'informacao', 'informacoes', 'tipo', 'tipos', 'forma', 'formas',
+  'detalhe', 'detalhes',
 ]);
 
 const OUT_OF_CATALOG_PATTERNS = Object.freeze([
@@ -625,8 +628,8 @@ function detectHumanHandoffRequest(text) {
 
   const patterns = [
     /\batendimento\s+humano\b/,
-    /\bfalar\s+com\s+(?:um[a]?\s+|o\s+|a\s+)?(?:atendente\s+humano|humano|atendente|pessoa(?:\s+real)?|alguem\s+da\s+equipe)\b/,
-    /\b(?:quero|preciso\s+de|gostaria\s+de|desejo|chama(?:r)?|transfere|transferir\s+para|passa(?:r)?\s+para)\s+(?:um[a]?\s+|o\s+|a\s+)?(?:atendente(?:\s+humano)?|humano|pessoa(?:\s+real)?|equipe\s+humana)\b/,
+    /\bfalar\s+com\s+(?:um[a]?\s+|o\s+|a\s+)?(?:atendente\s+humano|humano|atendente|pessoa(?:\s+real)?|alguem(?:\s+da\s+equipe)?|dono|dona|responsavel|gerente)\b/,
+    /\b(?:quero|preciso\s+de|gostaria\s+de|desejo|chama(?:r)?|pode\s+chamar|transfere|transferir\s+para|passa(?:r)?\s+para)\s+(?:um[a]?\s+|o\s+|a\s+)?(?:atendente(?:\s+humano)?|humano|pessoa(?:\s+real)?|equipe\s+humana|alguem|dono|dona|responsavel|gerente)\b/,
   ];
 
   return patterns.some((re) => re.test(normalized));
@@ -1783,11 +1786,14 @@ class AgentEngine {
     }
 
     // 5. Elo 3 — AtomicOutputGuard (< 2ms)
+    const hasOrderCommit = committedTransactions.some((c) => c?.type === 'order' && c?.record);
     const guard = this.outputGuard.validate({
       text: candidateText,
       catalogItems: context.catalogItems,
       toolResults,
       committedTransactions,
+      hasHumanHandoff: false,
+      enforceHandoffBlock: !softPauseEnabled && !hasOrderCommit,
     });
 
     if (guard.blocked) {
@@ -1870,6 +1876,35 @@ class AgentEngine {
         deliveryType: null,
         afterHours: false,
       };
+    }
+
+    if (
+      softPauseEnabled &&
+      !humanHandoff?.triggered &&
+      guard.claimedHumanHandoff
+    ) {
+      const hoursStatus = this.storeHoursService
+        ? this.storeHoursService.evaluateNow(context.partner, context.storefrontConfig)
+        : { isOpen: true, nextOpenLabel: null };
+      humanHandoff = {
+        triggered: true,
+        reason: 'LLM_CLAIMED_HANDOFF',
+        orderId: null,
+        deliveryType: null,
+        afterHours: hoursStatus?.isOpen === false,
+        nextOpenLabel: hoursStatus?.nextOpenLabel || null,
+      };
+      if (!/\b(?:assistente|atendimento)\s+autom[aá]tico\s+ficar[aá]\s+pausado\b/i.test(finalReplyText)) {
+        const pauseNote =
+          hoursStatus?.isOpen === false
+            ? hoursStatus?.nextOpenLabel
+              ? `Enquanto isso, o assistente automático ficará pausado e nossa equipe retornará a partir de ${hoursStatus.nextOpenLabel}.`
+              : 'Enquanto isso, o assistente automático ficará pausado até o próximo expediente.'
+            : 'A partir de agora, o assistente automático ficará pausado por aqui.';
+        finalReplyText = finalReplyText
+          ? `${finalReplyText}\n\n${pauseNote}`
+          : pauseNote;
+      }
     }
 
     if (

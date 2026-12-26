@@ -6,6 +6,62 @@ const { formatSplitsLabel } = require('../domain/PaymentCalculator');
 const QUESTION_CLAUSE_RE =
   /\b(posso|quer|deseja|gostaria|vamos|pode)\s+confirmar\b[^.!\n]*\??/gi;
 
+const INFORMATIVE_HANDOFF_CLAUSE_RES = Object.freeze([
+  /\b(?:quer|deseja|gostaria|posso|prefere|precisa)\s+(?:que\s+eu\s+)?(?:encaminhe|encaminhar|transfira|transferir|passe|passar|chame|chamar|fale|falar)\b[^.!?\n]*\??/gi,
+  /\b(?:se|caso)\s+(?:voce\s+)?(?:preferir|necessit(?:e|ar)|precis(?:e|ar)|quiser|desejar)\b[^.!?\n]*?(?:atendente|humano|equipe|pessoa|pausad[oa])[^.!?\n]*/gi,
+  /\b(?:basta|pode|e\s+so)\s+(?:dizer|enviar|escrever|mandar|pedir|solicitar|chamar)\s+["'“”]?atendimento\s+humano["'“”]?[^.!?\n]*/gi,
+  /\bvoce\s+pode\s+(?:pedir|solicitar|falar|chamar)\s+(?:um[a]?\s+|com\s+(?:um[a]?\s+)?)?(?:atendimento\s+humano|atendente|humano|pessoa|equipe)[^.!?\n]*/gi,
+  /\b(?:nossa\s+equipe(?:\s+humana)?|um\s+atendente(?:\s+humano)?)\s+pode\s+(?:ajudar|confirmar|verificar|assumir|atender)\s+se\s+(?:voce\s+)?(?:preferir|quiser|necessitar|precisar)[^.!?\n]*/gi,
+  /\ba\s+qualquer\s+momento\b[^.!?\n]*?(?:atendimento\s+humano|atendente|humano|equipe)[^.!?\n]*/gi,
+  /\bnao\s+(?:consegui|consigo)\s+(?:transferir|encaminhar)\b[^.!?\n]*/gi,
+]);
+
+const HUMAN_HANDOFF_CLAIM_RES = Object.freeze([
+  /\b(?:encaminhei|transferi|passei|direcionei|estou\s+(?:encaminhando|transferindo|passando|direcionando)|vou\s+(?:encaminhar|transferir|passar|direcionar)|encaminharei|transferirei|passarei)\b[^.!?\n]{0,60}\b(?:equipe(?:\s+humana)?|atendente(?:\s+humano)?|humano|pessoa(?:\s+real)?|atendimento\s+humano)\b/gi,
+  /\b(?:um[a]?\s+|o\s+|a\s+|noss[ao]\s+)?(?:atendente(?:\s+humano)?|equipe(?:\s+humana)?|alguem\s+da\s+equipe|humano)\s+(?:vai\s+assumir|assumira|esta\s+assumindo|assumiu|assumindo|entrara\s+em\s+contato|vai\s+entrar\s+em\s+contato|continuara\s+por\s+aqui|vai\s+continuar\s+por\s+aqui|vai\s+te\s+atender\s+por\s+aqui)\b/gi,
+  /\b(?:assistente\s+automatico|atendimento\s+automatico|bot|robo|ia)\s+(?:ficara|vai\s+ficar|esta|foi|permanece|permanecera)\s+pausad[oa]\b/gi,
+  /\bpausando\s+(?:o\s+|a\s+)?(?:atendimento|conversa|assistente|ia|robo|bot)\b/gi,
+]);
+
+const NEGATION_BEFORE_CLAIM_RE = /\b(?:nao|nunca|jamais|ainda\s+nao)\s+(?:vou\s+|estou\s+|foi\s+)?$/i;
+
+/**
+ * Detects whether assistant text asserts or promises an actual human handoff
+ * or automatic assistant pause, ignoring conditional/informative handoff offers.
+ * @param {string} text
+ * @returns {boolean}
+ */
+function detectHumanHandoffClaim(text) {
+  let normalized = String(text || '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!normalized) return false;
+
+  for (const re of INFORMATIVE_HANDOFF_CLAUSE_RES) {
+    re.lastIndex = 0;
+    normalized = normalized.replace(re, ' ');
+  }
+  normalized = normalized.replace(/\s+/g, ' ').trim();
+  if (!normalized) return false;
+
+  for (const re of HUMAN_HANDOFF_CLAIM_RES) {
+    re.lastIndex = 0;
+    let match;
+    while ((match = re.exec(normalized)) !== null) {
+      const prefix = normalized.slice(Math.max(0, match.index - 20), match.index);
+      if (NEGATION_BEFORE_CLAIM_RE.test(prefix)) {
+        continue;
+      }
+      return true;
+    }
+  }
+
+  return false;
+}
+
 const BOOKING_CONFIRM_CLAIM_RES = [
   /\b(agendamento|hor[aá]rio|reserva|atendimento)\s+(?:j[aá]\s+)?(?:foi\s+|est[aá]\s+)?(confirmad[oa]|agendad[oa]|marcad[oa]|anotad[oa]|registrad[oa]|conclu[ií]d[oa])\b/i,
   /\b(?:acabei\s+de\s+|j[aá]\s+)?(?:agendei|marquei|confirmei|registrei)\s+(?:o\s+seu|seu|sua|a\s+sua|o|a)\s+(?:hor[aá]rio|agendamento|consulta|atendimento|servi[cç]o)\b/i,
@@ -414,6 +470,9 @@ class AtomicOutputGuard {
     this.mixedFlowFallbackText =
       options.mixedFlowFallbackText ||
       'Para evitar qualquer erro, precisamos confirmar um por vez! Você prefere confirmar primeiro o agendamento do serviço ou o pedido do produto?';
+    this.handoffFallbackText =
+      options.handoffFallbackText ||
+      'Não consegui transferir automaticamente para nossa equipe agora. Se quiser falar com uma pessoa, envie "atendimento humano" que nossa equipe pode ajudar.';
   }
 
   /**
@@ -422,7 +481,9 @@ class AtomicOutputGuard {
    *   text: string,
    *   catalogItems?: Array<Record<string, any>>,
    *   toolResults?: Array<Record<string, any>>,
-   *   committedTransactions?: Array<{ type: 'appointment' | 'order', toolName: string, record: Record<string, any>, storefrontConfig?: Record<string, any> | null }>
+   *   committedTransactions?: Array<{ type: 'appointment' | 'order', toolName: string, record: Record<string, any>, storefrontConfig?: Record<string, any> | null }>,
+   *   hasHumanHandoff?: boolean,
+   *   enforceHandoffBlock?: boolean
    * }} params
    */
   validate({
@@ -430,6 +491,8 @@ class AtomicOutputGuard {
     catalogItems = [],
     toolResults = [],
     committedTransactions = [],
+    hasHumanHandoff = false,
+    enforceHandoffBlock = false,
   }) {
     const startNs = process.hrtime.bigint();
     let rawText = String(text || '').trim();
@@ -562,6 +625,22 @@ class AtomicOutputGuard {
       }
     }
 
+    // 3b. Phantom Human Handoff Claim Lock
+    const claimedHumanHandoff = detectHumanHandoffClaim(rawText);
+    if (enforceHandoffBlock === true && !hasHumanHandoff && claimedHumanHandoff) {
+      const latencyMs = Number(process.hrtime.bigint() - startNs) / 1e6;
+      return {
+        ok: false,
+        blocked: true,
+        reason: 'PHANTOM_HANDOFF_CLAIM',
+        text: this.handoffFallbackText,
+        originalText: rawText,
+        receipts: [],
+        claimedHumanHandoff: true,
+        latencyMs,
+      };
+    }
+
     // 4. Deterministic Receipt Attachment
     let finalText = rawText;
     if (receipts.length > 0) {
@@ -576,6 +655,7 @@ class AtomicOutputGuard {
       reason: null,
       text: finalText,
       receipts,
+      claimedHumanHandoff,
       latencyMs,
     };
   }
@@ -584,6 +664,7 @@ class AtomicOutputGuard {
 AtomicOutputGuard.extractBrlMentions = extractBrlMentions;
 AtomicOutputGuard.collectAllowedCents = collectAllowedCents;
 AtomicOutputGuard.detectConfirmationClaim = detectConfirmationClaim;
+AtomicOutputGuard.detectHumanHandoffClaim = detectHumanHandoffClaim;
 AtomicOutputGuard.formatDeterministicReceipt = formatDeterministicReceipt;
 
 module.exports = {
@@ -591,5 +672,6 @@ module.exports = {
   extractBrlMentions,
   collectAllowedCents,
   detectConfirmationClaim,
+  detectHumanHandoffClaim,
   formatDeterministicReceipt,
 };

@@ -308,6 +308,24 @@ async function bootstrap(options = {}) {
           });
         }
       },
+      onHumanReplyDetected: (evt) => {
+        try {
+          const res = sessionManagerRef?.handleOperatorPhoneReply?.(evt);
+          if (res && typeof res.catch === 'function') {
+            res.catch((err) => {
+              console.warn(
+                '[WA:PHONE_REPLY] handleOperatorPhoneReply failed:',
+                err?.message || err
+              );
+            });
+          }
+        } catch (err) {
+          console.warn(
+            '[WA:PHONE_REPLY] handleOperatorPhoneReply error:',
+            err?.message || err
+          );
+        }
+      },
     });
 
   const outboxWorker = new OutboundQueueWorker({

@@ -109,8 +109,18 @@ function createConversationRoutes(deps) {
             payload: {
               conversationId: updated.id,
               paused,
+              humanRequested: paused,
               actor: 'operator',
             },
+          });
+        }
+
+        if (!webhookDispatcher?.sseManager) {
+          emitSse('conversation.pause_changed', params.partnerId, {
+            conversationId: updated.id,
+            paused,
+            humanRequested: paused,
+            actor: 'operator',
           });
         }
 

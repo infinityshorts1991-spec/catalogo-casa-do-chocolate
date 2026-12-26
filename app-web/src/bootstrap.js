@@ -2048,21 +2048,33 @@ function initBrowserApp() {
 
     const pauseBtn = ev.target.closest('[data-conv-toggle-pause]');
     if (pauseBtn && pid) {
+      if (pauseBtn.dataset.busy === '1') return;
       const convId = pauseBtn.getAttribute('data-conv-toggle-pause');
       const currentlyPaused = pauseBtn.getAttribute('data-paused') === '1';
-      const chatJid = pauseBtn.getAttribute('data-chat-jid') || '';
-      const digits = String(chatJid).split('@')[0].split(':')[0].replace(/\D/g, '');
-      if (!currentlyPaused && digits && typeof window !== 'undefined') {
-        window.open(`https://wa.me/${digits}`, '_blank', 'noopener,noreferrer');
+      pauseBtn.dataset.busy = '1';
+      pauseBtn.disabled = true;
+      try {
+        await apiFetch(
+          `/api/v1/partners/${pid}/conversations/${encodeURIComponent(convId)}/pause`,
+          {
+            method: 'POST',
+            body: JSON.stringify({ paused: !currentlyPaused }),
+          }
+        );
+        await hydrateActiveView();
+      } catch (err) {
+        console.warn(
+          '[AUTONMAX] Falha ao alternar pausa da conversa:',
+          err?.message || err
+        );
+        pauseBtn.setAttribute(
+          'title',
+          err?.message || 'Falha ao atualizar status da IA. Tente novamente.'
+        );
+      } finally {
+        pauseBtn.dataset.busy = '0';
+        pauseBtn.disabled = false;
       }
-      await apiFetch(
-        `/api/v1/partners/${pid}/conversations/${encodeURIComponent(convId)}/pause`,
-        {
-          method: 'POST',
-          body: JSON.stringify({ paused: !currentlyPaused }),
-        }
-      ).catch(() => { });
-      await hydrateActiveView();
       return;
     }
 

@@ -1096,4 +1096,44 @@ describe('Layer 6 — Interface Híbrida Offline-First (SPA/PWA + Capacitor) & D
     assert.match(distView, /data-sac-card="true"/);
     assert.match(distView, /data-sac-field="sacFaqText"/);
   });
+
+  test('20. Onda 2: ConversationsView exibe última msg do cliente com escape XSS e bootstrap.js não abre wa.me ao pausar', () => {
+    const { ConversationsView } = require('../app-web/src/views/ConversationsView');
+    const view = new ConversationsView({ uiMode: 'guided' });
+    const xssPayload = '<img src=x onerror=alert(1)>';
+    const html = view.render({
+      items: [
+        {
+          id: 'c-xss',
+          external_chat_id: '5511999991111@s.whatsapp.net',
+          is_paused: 0,
+          last_customer_message: xssPayload,
+        },
+        {
+          id: 'c-empty',
+          external_chat_id: '5511999992222@s.whatsapp.net',
+          is_paused: 1,
+          last_customer_message: null,
+        },
+      ],
+    });
+
+    assert.equal(html.includes(xssPayload), false);
+    assert.ok(html.includes('&lt;img src=x onerror=alert(1)&gt;'));
+    assert.ok(html.includes('Sem mensagens do cliente ainda'));
+    assert.equal(html.includes('undefined'), false);
+    assert.equal(html.includes('>null<'), false);
+
+    const bootstrapSrc = fs.readFileSync(
+      path.join(VNEXT_ROOT, 'app-web/src/bootstrap.js'),
+      'utf8'
+    );
+    const pauseIdx = bootstrapSrc.indexOf("ev.target.closest('[data-conv-toggle-pause]')");
+    assert.ok(pauseIdx >= 0, 'Handler [data-conv-toggle-pause] must exist in bootstrap.js');
+    const nextActionIdx = bootstrapSrc.indexOf("const actionBtn = ev.target.closest('[data-action]')", pauseIdx);
+    const pauseBlock = bootstrapSrc.slice(pauseIdx, nextActionIdx);
+    assert.equal(/wa\.me/i.test(pauseBlock), false, 'Pause handler must not open wa.me');
+    assert.equal(/window\.open/i.test(pauseBlock), false, 'Pause handler must not call window.open');
+    assert.match(pauseBlock, /\/pause/);
+  });
 });

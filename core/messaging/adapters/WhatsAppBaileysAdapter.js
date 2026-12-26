@@ -16,6 +16,10 @@ const DEFAULT_CORRUPTED_RESET_WINDOW_MS = 10 * 60_000;
 const DEFAULT_CORRUPTED_RETRY_BACKOFF_MS = 15_000;
 const DEFAULT_RETRY_CACHE_MAX_ENTRIES = 500;
 const DEFAULT_RETRY_CACHE_TTL_MS = 10 * 60_000;
+const DEFAULT_LID_MAP_MAX_ENTRIES = 1000;
+const DEFAULT_LID_MAP_TTL_MS = 24 * 60 * 60_000;
+const DEFAULT_OUTBOUND_TEXT_MAX_ENTRIES = 100;
+const DEFAULT_OUTBOUND_TEXT_TTL_MS = 20_000;
 const DEFAULT_LOGGER_THROTTLE_MS = 30_000;
 
 const LIBSIGNAL_ERROR_PREFIXES = Object.freeze([
@@ -217,6 +221,94 @@ function extractJidDigits(jid) {
 }
 
 /**
+ * Extracts epoch milliseconds from Baileys `msg.messageTimestamp` (number, numeric string, or Long).
+ * @param {unknown} rawTs
+ * @returns {number | null}
+ */
+function extractMessageTimestampMs(rawTs) {
+  if (rawTs === null || rawTs === undefined) return null;
+  let num = null;
+  if (typeof rawTs === 'number') {
+    num = rawTs;
+  } else if (typeof rawTs === 'string' && /^\d+$/.test(rawTs.trim())) {
+    num = Number(rawTs.trim());
+  } else if (typeof rawTs === 'object') {
+    if (typeof rawTs.toNumber === 'function') {
+      num = rawTs.toNumber();
+    } else if (Number.isFinite(Number(rawTs.low))) {
+      num = Number(rawTs.low);
+    }
+  }
+  if (!Number.isFinite(num) || num <= 0) return null;
+  return num < 1e12 ? num * 1000 : num;
+}
+
+/**
+ * Normalizes message text for short-lived outbound echo correlation.
+ * @param {unknown} text
+ * @returns {string}
+ */
+function normalizeEchoText(text) {
+  return String(text || '')
+    .trim()
+    .toLowerCase()
+    .replace(/\s+/g, ' ');
+}
+
+/**
+ * Classifies an allowlisted human WhatsApp message payload (ignoring protocol/reaction/key events).
+ * @param {Record<string, any> | null | undefined} content
+ * @returns {{ allowed: boolean, mediaType: string, hasMedia: boolean, text: string }}
+ */
+function classifyHumanMessagePayload(content) {
+  if (!content || typeof content !== 'object') {
+    return { allowed: false, mediaType: 'unknown', hasMedia: false, text: '' };
+  }
+  if (typeof content.conversation === 'string') {
+    return { allowed: true, mediaType: 'text', hasMedia: false, text: content.conversation };
+  }
+  if (content.extendedTextMessage && typeof content.extendedTextMessage === 'object') {
+    return {
+      allowed: true,
+      mediaType: 'text',
+      hasMedia: false,
+      text: String(content.extendedTextMessage.text || ''),
+    };
+  }
+  if (content.imageMessage && typeof content.imageMessage === 'object') {
+    return {
+      allowed: true,
+      mediaType: 'image',
+      hasMedia: true,
+      text: String(content.imageMessage.caption || ''),
+    };
+  }
+  if (content.videoMessage && typeof content.videoMessage === 'object') {
+    return {
+      allowed: true,
+      mediaType: 'video',
+      hasMedia: true,
+      text: String(content.videoMessage.caption || ''),
+    };
+  }
+  if (content.audioMessage && typeof content.audioMessage === 'object') {
+    return { allowed: true, mediaType: 'audio', hasMedia: true, text: '' };
+  }
+  if (content.documentMessage && typeof content.documentMessage === 'object') {
+    return {
+      allowed: true,
+      mediaType: 'document',
+      hasMedia: true,
+      text: String(content.documentMessage.caption || ''),
+    };
+  }
+  if (content.stickerMessage && typeof content.stickerMessage === 'object') {
+    return { allowed: true, mediaType: 'sticker', hasMedia: true, text: '' };
+  }
+  return { allowed: false, mediaType: 'unknown', hasMedia: false, text: '' };
+}
+
+/**
  * WhatsApp Baileys ChannelAdapter:
  * - Preserves #000000 QR rendering, syncFullHistory: false, Browsers.ubuntu('Chrome'),
  *   anti-loop self-echo guards, stepped backoff without credential wipe, and 2-min stability reset.
@@ -273,6 +365,29 @@ class WhatsAppBaileysAdapter extends ChannelAdapter {
     this.onQrUpdate = options.onQrUpdate || null;
     this.onConnectionChange = options.onConnectionChange || null;
     this.onSessionSuperseded = options.onSessionSuperseded || null;
+    this.onHumanReplyDetected =
+      typeof options.onHumanReplyDetected === 'function'
+        ? options.onHumanReplyDetected
+        : null;
+    this.autoPauseOnPhoneReply =
+      options.autoPauseOnPhoneReply ??
+      (process.env.WA_AUTO_PAUSE_ON_PHONE_REPLY !== 'false');
+    this.lidMapMaxEntries = Math.max(
+      1,
+      Number(options.lidMapMaxEntries) || DEFAULT_LID_MAP_MAX_ENTRIES
+    );
+    this.lidMapTtlMs = Math.max(
+      1,
+      Number(options.lidMapTtlMs) || DEFAULT_LID_MAP_TTL_MS
+    );
+    this.outboundTextMaxEntries = Math.max(
+      1,
+      Number(options.outboundTextMaxEntries) || DEFAULT_OUTBOUND_TEXT_MAX_ENTRIES
+    );
+    this.outboundTextTtlMs = Math.max(
+      1,
+      Number(options.outboundTextTtlMs) || DEFAULT_OUTBOUND_TEXT_TTL_MS
+    );
     this.logger = options.logger || console;
     this.enableLibsignalLogThrottle =
       options.enableLibsignalLogThrottle ??
@@ -308,11 +423,20 @@ class WhatsAppBaileysAdapter extends ChannelAdapter {
         isPairingReset: false,
         phoneNumber: null,
         lidNumber: null,
+        connectedAtMs: 0,
         lastEventTime: Date.now(),
         stabilityTimer: null,
         reconnectTimer: null,
         recentSentTexts: new Set(),
         sentMsgIds: new Set(),
+        lidToPnMap: new BoundedRetryCache({
+          maxEntries: this.lidMapMaxEntries,
+          ttlMs: this.lidMapTtlMs,
+        }),
+        recentOutboundTexts: new BoundedRetryCache({
+          maxEntries: this.outboundTextMaxEntries,
+          ttlMs: this.outboundTextTtlMs,
+        }),
       };
       this._sessions.set(sessionKey, st);
     }
@@ -574,36 +698,155 @@ class WhatsAppBaileysAdapter extends ChannelAdapter {
   }
 
   /**
+   * Resolves a canonical `@s.whatsapp.net` chat JID from `@lid` using Baileys `senderPn`/`participantPn`
+   * and the bounded per-session `lidToPnMap` cache (timer-free, lazy TTL + FIFO).
+   * @private
+   */
+  _resolveCanonicalChatJid(st, msg, rawRemoteJid) {
+    const raw = String(rawRemoteJid || '');
+    if (!raw || raw.endsWith('@g.us') || raw.includes('status@broadcast')) {
+      return { canonicalChatJid: raw, rawChatId: null };
+    }
+    if (!raw.endsWith('@lid')) {
+      return { canonicalChatJid: raw, rawChatId: null };
+    }
+
+    const myNumber = extractJidDigits(st.sock?.user?.id) || st.phoneNumber || '';
+    const myLid = extractJidDigits(st.sock?.user?.lid) || st.lidNumber || '';
+    const pnCandidate = msg?.key?.senderPn || msg?.key?.participantPn || '';
+    const pnDigits = extractJidDigits(pnCandidate);
+
+    if (
+      pnDigits.length >= 10 &&
+      pnDigits.length <= 15 &&
+      (!myNumber || pnDigits !== myNumber) &&
+      (!myLid || pnDigits !== myLid)
+    ) {
+      const pnJid = `${pnDigits}@s.whatsapp.net`;
+      st.lidToPnMap?.set(raw, pnJid);
+      return { canonicalChatJid: pnJid, rawChatId: raw };
+    }
+
+    const cachedPnJid = st.lidToPnMap?.get(raw);
+    if (cachedPnJid) {
+      return { canonicalChatJid: cachedPnJid, rawChatId: raw };
+    }
+
+    return { canonicalChatJid: raw, rawChatId: null };
+  }
+
+  /**
+   * Checks and consumes a matching pre-recorded bot outbound text fingerprint to avoid
+   * false-positive auto-pause when a `fromMe: true` echo arrives before `sendMessage()` resolves.
+   * @private
+   */
+  _consumeRecentOutboundFingerprint(st, jids, trimmedText) {
+    if (!trimmedText || !st.recentOutboundTexts) return false;
+    const norm = normalizeEchoText(trimmedText);
+    if (!norm) return false;
+    for (const jid of jids) {
+      if (!jid) continue;
+      const digits = extractJidDigits(jid) || String(jid);
+      const fp = `${digits}::${norm}`;
+      if (st.recentOutboundTexts.get(fp)) {
+        st.recentOutboundTexts.del(fp);
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /**
    * Normalizes and filters incoming Baileys message before emitting to Layer 4 pipeline.
+   * Also detects genuine manual replies sent from the store's phone (`fromMe: true`)
+   * to trigger `onHumanReplyDetected` safely without bot echo races.
    * @private
    */
   async _handleBaileysMessage(st, msg, downloadMediaMessage) {
     const remoteJid = msg?.key?.remoteJid || '';
     const msgId = msg?.key?.id || '';
 
-    // 1. Anti-loop: ignore outbound / self-sent messages (session-local & adapter-wide)
-    if (
-      !msgId ||
-      msg?.key?.fromMe === true ||
-      st.sentMsgIds.has(msgId) ||
-      this._recentGlobalSentIds.has(msgId)
-    ) {
-      return;
-    }
-    if (!remoteJid || remoteJid.includes('status@broadcast')) {
+    if (!msgId || !remoteJid || remoteJid.includes('status@broadcast')) {
       return;
     }
 
-    // 2. Anti-loop: ignore messages originating from the bot's own phone number OR own LID
+    // 1. Anti-loop: ignore messages already sent by this bot (session-local & adapter-wide)
+    if (st.sentMsgIds.has(msgId) || this._recentGlobalSentIds.has(msgId)) {
+      return;
+    }
+
     const myNumber = extractJidDigits(st.sock?.user?.id) || st.phoneNumber || '';
     const myLid = extractJidDigits(st.sock?.user?.lid) || st.lidNumber || '';
+
+    // 1b. Manual phone reply detection (`fromMe: true`): never emits inbound AI event
+    if (msg?.key?.fromMe === true) {
+      if (!this.autoPauseOnPhoneReply || !this.onHumanReplyDetected) {
+        return;
+      }
+      if (remoteJid.endsWith('@g.us') || remoteJid.includes('status@broadcast')) {
+        return;
+      }
+
+      const { canonicalChatJid, rawChatId } = this._resolveCanonicalChatJid(st, msg, remoteJid);
+      const targetDigits = extractJidDigits(canonicalChatJid);
+      const rawDigits = extractJidDigits(remoteJid);
+      if (
+        (targetDigits && ((myNumber && targetDigits === myNumber) || (myLid && targetDigits === myLid))) ||
+        (rawDigits && ((myNumber && rawDigits === myNumber) || (myLid && rawDigits === myLid)))
+      ) {
+        return;
+      }
+
+      const timestampMs = extractMessageTimestampMs(msg?.messageTimestamp);
+      if (timestampMs !== null && st.connectedAtMs > 0 && timestampMs < st.connectedAtMs - 2000) {
+        return;
+      }
+
+      const classified = classifyHumanMessagePayload(msg?.message);
+      if (!classified.allowed) {
+        return;
+      }
+
+      const trimmedText = String(classified.text || '').trim();
+      if (
+        trimmedText &&
+        this._consumeRecentOutboundFingerprint(st, [canonicalChatJid, remoteJid], trimmedText)
+      ) {
+        return;
+      }
+
+      try {
+        await this.onHumanReplyDetected({
+          sessionKey: st.sessionKey,
+          chatId: canonicalChatJid,
+          ...(rawChatId ? { rawChatId } : {}),
+          messageId: msgId,
+          text: trimmedText,
+          hasMedia: classified.hasMedia,
+          mediaType: classified.mediaType,
+          timestampMs: timestampMs ?? Date.now(),
+        });
+      } catch (err) {
+        this.logger.warn?.(
+          `[WA:${st.sessionKey}] onHumanReplyDetected failed:`,
+          err?.message || err
+        );
+      }
+      return;
+    }
+
+    // 2. Anti-loop: ignore messages originating from the bot's own phone number, own LID, or own senderPn
     const senderNumber = extractJidDigits(msg?.key?.participant || remoteJid);
+    const senderPnDigits = extractJidDigits(msg?.key?.senderPn);
     if (
-      senderNumber &&
-      ((myNumber && myNumber === senderNumber) || (myLid && myLid === senderNumber))
+      (senderNumber &&
+        ((myNumber && myNumber === senderNumber) || (myLid && myLid === senderNumber))) ||
+      (senderPnDigits && myNumber && myNumber === senderPnDigits)
     ) {
       return;
     }
+
+    const { canonicalChatJid, rawChatId } = this._resolveCanonicalChatJid(st, msg, remoteJid);
 
     let text =
       msg.message?.conversation ||
@@ -652,7 +895,7 @@ class WhatsAppBaileysAdapter extends ChannelAdapter {
 
     // 4. Anti-echo: drop exact matches of recently sent bot replies
     if (trimmedText) {
-      const norm = trimmedText.toLowerCase().replace(/\s+/g, ' ');
+      const norm = normalizeEchoText(trimmedText);
       if (st.recentSentTexts.has(norm)) {
         return;
       }
@@ -668,8 +911,9 @@ class WhatsAppBaileysAdapter extends ChannelAdapter {
       sessionKey: st.sessionKey,
       partnerId,
       channel: 'whatsapp',
-      chatId: remoteJid,
-      senderId: msg.key?.participant || remoteJid,
+      chatId: canonicalChatJid,
+      ...(rawChatId ? { rawChatId } : {}),
+      senderId: msg.key?.participant || canonicalChatJid,
       pushName: msg.pushName || null,
       text: trimmedText,
       mediaType,
@@ -711,6 +955,7 @@ class WhatsAppBaileysAdapter extends ChannelAdapter {
 
     if (connection === 'open') {
       st.status = 'CONNECTED';
+      st.connectedAtMs = Date.now();
       st.isInitializing = false;
       st.isPairingReset = false;
       st.lastQrBase64 = null;
@@ -976,6 +1221,9 @@ class WhatsAppBaileysAdapter extends ChannelAdapter {
     st.lastRawQr = null;
     st.lastQrBase64 = null;
     st.phoneNumber = null;
+    st.connectedAtMs = 0;
+    st.lidToPnMap?.flushAll();
+    st.recentOutboundTexts?.flushAll();
     st.lastEventTime = Date.now();
 
     try {
@@ -1189,6 +1437,23 @@ class WhatsAppBaileysAdapter extends ChannelAdapter {
       content = { text: String(payload.text || '') };
     }
 
+    // Record outbound text fingerprint BEFORE calling sock.sendMessage() so an early
+    // `fromMe: true` echo racing ahead of the resolved messageId is never mistaken for a phone reply.
+    if (payload.text) {
+      const norm = normalizeEchoText(payload.text);
+      if (norm && st.recentOutboundTexts) {
+        const targetDigits = extractJidDigits(recipientId) || String(recipientId);
+        st.recentOutboundTexts.set(`${targetDigits}::${norm}`, true);
+        const mappedPn = st.lidToPnMap?.get(String(recipientId));
+        if (mappedPn) {
+          const pnDigits = extractJidDigits(mappedPn);
+          if (pnDigits) {
+            st.recentOutboundTexts.set(`${pnDigits}::${norm}`, true);
+          }
+        }
+      }
+    }
+
     const sent = await st.sock.sendMessage(recipientId, content);
     const messageId = sent?.key?.id || `wa_${crypto.randomUUID()}`;
     st.sentMsgIds.add(messageId);
@@ -1219,8 +1484,10 @@ class WhatsAppBaileysAdapter extends ChannelAdapter {
    */
   async close() {
     try {
-      for (const sessionKey of Array.from(this._sessions.keys())) {
+      for (const [sessionKey, st] of Array.from(this._sessions.entries())) {
         await this.disconnect(sessionKey);
+        st?.lidToPnMap?.flushAll();
+        st?.recentOutboundTexts?.flushAll();
       }
       this._sessions.clear();
     } finally {

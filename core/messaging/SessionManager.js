@@ -530,6 +530,7 @@ class SessionManager {
     const partnerId = event.partnerId || parsed?.partnerId;
     const channel = String(event.channel || 'whatsapp');
     const chatId = String(event.chatId || '');
+    const rawChatId = event.rawChatId ? String(event.rawChatId) : null;
     const eventKey = String(event.eventKey || `${sessionKey}:${event.msgId || ''}`);
 
     if (!partnerId || !chatId) {
@@ -546,19 +547,85 @@ class SessionManager {
 
     let handedOffToDebouncer = false;
     try {
-      const customer = this.customerRepository.upsert({
-        partnerId,
-        channel,
-        externalId: chatId,
-        name: event.pushName || null,
-      });
+      let customer = null;
+      let conversation = null;
 
-      const conversation = this.conversationRepository.upsertConversation({
-        partnerId,
-        customerId: customer.id,
-        channel,
-        externalChatId: chatId,
-      });
+      if (rawChatId && rawChatId !== chatId) {
+        const canonicalConv = this.conversationRepository.findByExternalChatId(
+          partnerId,
+          channel,
+          chatId
+        );
+        const legacyConv = this.conversationRepository.findByExternalChatId(
+          partnerId,
+          channel,
+          rawChatId
+        );
+
+        if (
+          canonicalConv &&
+          legacyConv &&
+          Number(legacyConv.is_paused) === 1 &&
+          Number(canonicalConv.is_paused) === 0
+        ) {
+          const pauseText = event.sttFailed
+            ? '[áudio não transcrito]'
+            : String(event.text || '').trim();
+          if (pauseText) {
+            this.pauseController.recordPausedMessage({
+              partnerId,
+              conversationId: legacyConv.id,
+              role: 'customer',
+              text: pauseText,
+            });
+            this._emitRealtime('conversation.message_created', partnerId, {
+              conversationId: legacyConv.id,
+              direction: 'INBOUND',
+              paused: true,
+            });
+          }
+          if (eventKey) {
+            this.queueRepository.markEventProcessed(eventKey, sessionKey);
+          }
+          console.log(
+            `[SOFT_PAUSE_LEGACY_LID] Suppressed AI reply partner=${partnerId} canonicalConv=${canonicalConv.id} legacyConv=${legacyConv.id}`
+          );
+          return {
+            ok: true,
+            paused: true,
+            legacyLidPaused: true,
+            conversationId: legacyConv.id,
+          };
+        }
+
+        if (!canonicalConv && legacyConv) {
+          conversation = legacyConv;
+          customer =
+            this.customerRepository.findById(legacyConv.customer_id, { partnerId }) ||
+            this.customerRepository.upsert({
+              partnerId,
+              channel,
+              externalId: rawChatId,
+              name: event.pushName || null,
+            });
+        }
+      }
+
+      if (!conversation) {
+        customer = this.customerRepository.upsert({
+          partnerId,
+          channel,
+          externalId: chatId,
+          name: event.pushName || null,
+        });
+
+        conversation = this.conversationRepository.upsertConversation({
+          partnerId,
+          customerId: customer.id,
+          channel,
+          externalChatId: chatId,
+        });
+      }
 
       // Soft-Pause (Global via partners.is_active === 0 OR per-conversation):
       // AI stays silent, WhatsApp socket stays live, messages recorded in SQLite JSON
@@ -895,6 +962,121 @@ class SessionManager {
       humanHandoffReason: commitRes.humanHandoffReason || null,
       consolidatedCount: batch.count,
     };
+  }
+
+  /**
+   * Handles a genuine manual reply sent by the store team directly from WhatsApp on the phone
+   * (`fromMe: true`), auto-pausing the conversation (when `softPause !== false`) and recording
+   * the operator interaction in `paused_context_json`.
+   * @param {{
+   *   sessionKey: string,
+   *   partnerId?: string | null,
+   *   channel?: string,
+   *   chatId: string,
+   *   rawChatId?: string | null,
+   *   messageId?: string | null,
+   *   text?: string,
+   *   hasMedia?: boolean,
+   *   mediaType?: string,
+   *   timestampMs?: number
+   * }} evt
+   */
+  async handleOperatorPhoneReply(evt = {}) {
+    const sessionKey = String(evt.sessionKey || '');
+    const parsed = sessionKey ? parseSessionKey(sessionKey) : null;
+    const partnerId = evt.partnerId || parsed?.partnerId;
+    const channel = String(evt.channel || 'whatsapp');
+    const chatId = String(evt.chatId || '').trim();
+    const rawChatId = evt.rawChatId ? String(evt.rawChatId).trim() : null;
+
+    if (!partnerId || !chatId) {
+      return { ok: false, skipped: true, reason: 'MISSING_TARGET' };
+    }
+
+    const partner = this.partnerRepository.findById(partnerId);
+    if (!partner) {
+      return { ok: false, skipped: true, reason: 'PARTNER_NOT_FOUND' };
+    }
+    if (partner.feature_flags?.softPause === false) {
+      return { ok: true, skipped: true, reason: 'SOFT_PAUSE_DISABLED' };
+    }
+
+    let conv = this.conversationRepository.findByExternalChatId(
+      partnerId,
+      channel,
+      chatId
+    );
+    if (!conv && rawChatId && rawChatId !== chatId) {
+      conv = this.conversationRepository.findByExternalChatId(
+        partnerId,
+        channel,
+        rawChatId
+      );
+    }
+    if (!conv) {
+      const customer = this.customerRepository.upsert({
+        partnerId,
+        channel,
+        externalId: chatId,
+      });
+      conv = this.conversationRepository.upsertConversation({
+        partnerId,
+        customerId: customer.id,
+        channel,
+        externalChatId: chatId,
+      });
+    }
+
+    const MEDIA_LABELS_PT = {
+      image: '[Mídia enviada pela equipe: imagem]',
+      audio: '[Mídia enviada pela equipe: áudio]',
+      video: '[Mídia enviada pela equipe: vídeo]',
+      document: '[Mídia enviada pela equipe: documento]',
+      sticker: '[Mídia enviada pela equipe: figurinha]',
+    };
+    const trimmedText = String(evt.text || '').trim();
+    const operatorText =
+      trimmedText ||
+      MEDIA_LABELS_PT[String(evt.mediaType || '').toLowerCase()] ||
+      '[Mídia enviada pela equipe]';
+
+    this.pauseController.recordPausedMessage({
+      partnerId,
+      conversationId: conv.id,
+      role: 'operator',
+      text: operatorText,
+      ts: Number.isFinite(evt.timestampMs) ? evt.timestampMs : Date.now(),
+    });
+
+    if (Number(conv.is_paused) === 0) {
+      this.pauseController.pause({
+        partnerId,
+        conversationId: conv.id,
+        humanRequested: true,
+      });
+      this._emitRealtime('conversation.pause_changed', partnerId, {
+        conversationId: conv.id,
+        paused: true,
+        humanRequested: true,
+        reason: 'OPERATOR_PHONE_REPLY',
+      });
+      const logFn =
+        typeof this.logger?.info === 'function'
+          ? this.logger.info.bind(this.logger)
+          : console.log;
+      logFn(
+        `[AUTO_PAUSE_PHONE_REPLY] partner=${partnerId} conv=${conv.id} chatId=${chatId}`
+      );
+      return { ok: true, paused: true, newlyPaused: true, conversationId: conv.id };
+    }
+
+    this._emitRealtime('conversation.message_created', partnerId, {
+      conversationId: conv.id,
+      direction: 'OUTBOUND',
+      role: 'operator',
+      paused: true,
+    });
+    return { ok: true, paused: true, newlyPaused: false, conversationId: conv.id };
   }
 
   /**

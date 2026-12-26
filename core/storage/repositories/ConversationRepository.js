@@ -3,6 +3,47 @@
 const crypto = require('node:crypto');
 const { DatabaseManager } = require('../DatabaseManager');
 
+const LAST_CUSTOMER_PREVIEW_MAX_LEN = 200;
+
+/**
+ * Safely parses SQLite DATETIME (`YYYY-MM-DD HH:MM:SS` UTC), ISO string,
+ * or numeric epoch ms into a finite epoch ms number, or `null`.
+ * @param {unknown} raw
+ * @returns {number | null}
+ */
+function toEpochMs(raw) {
+  if (raw === null || raw === undefined || raw === '') return null;
+  if (typeof raw === 'number') {
+    return Number.isFinite(raw) ? raw : null;
+  }
+  const str = String(raw).trim();
+  if (!str) return null;
+  if (/^\d+$/.test(str)) {
+    const num = Number(str);
+    return Number.isFinite(num) ? num : null;
+  }
+  const normalized =
+    /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}/.test(str) && !/(?:Z|[+-]\d{2}:?\d{2})$/i.test(str)
+      ? `${str.replace(' ', 'T')}Z`
+      : str;
+  const parsed = Date.parse(normalized);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+/**
+ * Collapses whitespace/newlines and truncates preview text cleanly.
+ * @param {unknown} raw
+ * @param {number} [maxLen=200]
+ * @returns {string | null}
+ */
+function normalizeMessagePreview(raw, maxLen = LAST_CUSTOMER_PREVIEW_MAX_LEN) {
+  if (typeof raw !== 'string') return null;
+  const clean = raw.replace(/\s+/g, ' ').trim();
+  if (!clean) return null;
+  if (clean.length <= maxLen) return clean;
+  return `${clean.slice(0, maxLen - 1).trimEnd()}…`;
+}
+
 /**
  * Normalizes a conversation row with parsed paused_context array.
  * @param {Record<string, unknown> | null | undefined} row
@@ -141,6 +182,16 @@ class ConversationRepository {
   }
 
   /**
+   * Alias of `findByExternalChat` scoped strictly by `(partner_id, channel, external_chat_id)`.
+   * @param {string} partnerId
+   * @param {string} channel
+   * @param {string} externalChatId
+   */
+  findByExternalChatId(partnerId, channel, externalChatId) {
+    return this.findByExternalChat(partnerId, channel, externalChatId);
+  }
+
+  /**
    * Toggles persisted soft-pause and human handoff state.
    * @param {string} id
    * @param {boolean} isPaused
@@ -265,14 +316,18 @@ class ConversationRepository {
   }
 
   /**
-   * Lists all conversations for a partner ordered by most recent message.
+   * Lists all conversations for a partner ordered by most recent message,
+   * enriching each entry with `last_customer_message` (`string | null`, max 200 chars)
+   * and `last_customer_message_at` (`number | null`, epoch ms) chosen as the most recent
+   * customer utterance between `messages` (`direction = 'INBOUND'`) and `paused_context`
+   * (`role === 'customer'`).
    * @param {string} partnerId
    * @param {{ limit?: number, offset?: number }} [options]
    */
   listByPartner(partnerId, options = {}) {
     const limit = Number.isInteger(options.limit) ? options.limit : 100;
     const offset = Number.isInteger(options.offset) ? options.offset : 0;
-    return this._db()
+    const conversations = this._db()
       .prepare(
         `SELECT * FROM conversations
          WHERE partner_id = ?
@@ -281,6 +336,80 @@ class ConversationRepository {
       )
       .all(partnerId, limit, offset)
       .map(hydrateConversation);
+
+    if (conversations.length === 0) return [];
+
+    const ids = conversations.map((c) => c.id);
+    const placeholders = ids.map(() => '?').join(', ');
+    const inboundRows = this._db()
+      .prepare(
+        `SELECT conversation_id, content, created_at
+         FROM messages
+         WHERE partner_id = ? AND direction = 'INBOUND' AND conversation_id IN (${placeholders})
+         ORDER BY created_at DESC, rowid DESC`
+      )
+      .all(partnerId, ...ids);
+
+    const latestInboundByConv = new Map();
+    for (const row of inboundRows) {
+      const plain = DatabaseManager.toPlain(row);
+      if (!plain || latestInboundByConv.has(plain.conversation_id)) continue;
+      latestInboundByConv.set(plain.conversation_id, plain);
+    }
+
+    return conversations.map((conv) => {
+      const inbound = latestInboundByConv.get(conv.id) || null;
+      const inboundText = inbound ? normalizeMessagePreview(inbound.content) : null;
+      const inboundTs = inbound && inboundText ? toEpochMs(inbound.created_at) : null;
+
+      let pausedText = null;
+      let pausedTs = null;
+      if (Array.isArray(conv.paused_context)) {
+        for (let i = 0; i < conv.paused_context.length; i += 1) {
+          const entry = conv.paused_context[i];
+          if (!entry || entry.role !== 'customer' || typeof entry.text !== 'string') {
+            continue;
+          }
+          const candidate = normalizeMessagePreview(entry.text);
+          if (!candidate) continue;
+          const entryTs = toEpochMs(entry.ts);
+          if (pausedText === null) {
+            pausedText = candidate;
+            pausedTs = entryTs;
+          } else if (
+            entryTs !== null &&
+            (pausedTs === null || entryTs >= pausedTs)
+          ) {
+            pausedText = candidate;
+            pausedTs = entryTs;
+          } else if (entryTs === null && pausedTs === null) {
+            pausedText = candidate;
+          }
+        }
+      }
+
+      let lastCustomerMessage = null;
+      let lastCustomerMessageAt = null;
+
+      if (inboundText && pausedText) {
+        const usePaused =
+          pausedTs !== null && (inboundTs === null || pausedTs >= inboundTs);
+        lastCustomerMessage = usePaused ? pausedText : inboundText;
+        lastCustomerMessageAt = usePaused ? pausedTs : inboundTs;
+      } else if (pausedText) {
+        lastCustomerMessage = pausedText;
+        lastCustomerMessageAt = pausedTs;
+      } else if (inboundText) {
+        lastCustomerMessage = inboundText;
+        lastCustomerMessageAt = inboundTs;
+      }
+
+      return {
+        ...conv,
+        last_customer_message: lastCustomerMessage,
+        last_customer_message_at: lastCustomerMessageAt,
+      };
+    });
   }
 
   /**

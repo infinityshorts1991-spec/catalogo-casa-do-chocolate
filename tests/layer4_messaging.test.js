@@ -1486,4 +1486,277 @@ describe('Layer 4 — Mensageria Resiliente, Debouncer & Fila Anti-Ban', () => {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  test('18. Onda 3: reconciliação @lid via senderPn/lidToPnMap (FIFO + reset + eco próprio) e auto-pause seguro em fromMe', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'autonmax-l4-onda3-'));
+    let currentSock = null;
+    const inboundEvents = [];
+    const humanReplies = [];
+    let holdSendResolve = null;
+
+    const makeMockSock = () => {
+      const sock = {
+        user: {
+          id: '5511000000000:1@s.whatsapp.net',
+          lid: '209844267176027:1@lid',
+        },
+        ev: new EventEmitter(),
+        ws: { close() {} },
+        end() {},
+        async sendMessage(jid, content) {
+          if (holdSendResolve) {
+            await new Promise((resolve) => {
+              holdSendResolve = resolve;
+            });
+          }
+          return { key: { id: `bot_${Date.now()}_${Math.random()}` } };
+        },
+      };
+      currentSock = sock;
+      return sock;
+    };
+
+    const adapter = new WhatsAppBaileysAdapter({
+      authDirResolver: (sk) => path.join(tmpDir, sk.replace(/:/g, '_')),
+      partnerIdResolver: () => 'prt-o3',
+      lidMapMaxEntries: 2,
+      onHumanReplyDetected: (evt) => {
+        humanReplies.push(evt);
+      },
+      baileysLoader: () => ({
+        makeWASocket: () => makeMockSock(),
+        default: () => makeMockSock(),
+        useMultiFileAuthState: async () => ({ state: {}, saveCreds: async () => {} }),
+        fetchLatestBaileysVersion: async () => ({ version: [2, 3000, 1] }),
+        DisconnectReason: { loggedOut: 401 },
+        Browsers: { ubuntu: () => ['Ubuntu', 'Chrome', '22.04.4'] },
+      }),
+    });
+    adapter.onMessage((evt) => {
+      inboundEvents.push(evt);
+    });
+
+    try {
+      await adapter.connect('pme:prt-o3');
+      currentSock.ev.emit('connection.update', { connection: 'open' });
+      await new Promise((r) => setTimeout(r, 15));
+
+      // 1. @lid + senderPn -> resolve para PN canônico + envia rawChatId e popula lidToPnMap
+      await currentSock.ev.emit('messages.upsert', {
+        type: 'notify',
+        messages: [
+          {
+            key: {
+              id: 'm-lid-1',
+              fromMe: false,
+              remoteJid: '11111111111111@lid',
+              senderPn: '5511988881111@s.whatsapp.net',
+            },
+            pushName: 'Cliente 1',
+            message: { conversation: 'Oi com senderPn' },
+          },
+        ],
+      });
+      assert.equal(inboundEvents.length, 1);
+      assert.equal(inboundEvents[0].chatId, '5511988881111@s.whatsapp.net');
+      assert.equal(inboundEvents[0].rawChatId, '11111111111111@lid');
+
+      // 2. Mensagem seguinte do mesmo @lid SEM senderPn usa fallback lidToPnMap
+      await currentSock.ev.emit('messages.upsert', {
+        type: 'notify',
+        messages: [
+          {
+            key: {
+              id: 'm-lid-2',
+              fromMe: false,
+              remoteJid: '11111111111111@lid',
+            },
+            message: { conversation: 'Segunda msg sem senderPn' },
+          },
+        ],
+      });
+      assert.equal(inboundEvents.length, 2);
+      assert.equal(inboundEvents[1].chatId, '5511988881111@s.whatsapp.net');
+      assert.equal(inboundEvents[1].rawChatId, '11111111111111@lid');
+
+      // 3. Eco próprio via senderPn === myNumber é ignorado
+      await currentSock.ev.emit('messages.upsert', {
+        type: 'notify',
+        messages: [
+          {
+            key: {
+              id: 'm-self-pn',
+              fromMe: false,
+              remoteJid: '99999999999999@lid',
+              senderPn: '5511000000000@s.whatsapp.net',
+            },
+            message: { conversation: 'Eco proprio via senderPn' },
+          },
+        ],
+      });
+      assert.equal(inboundEvents.length, 2);
+
+      // 4. Teto FIFO do lidToPnMap (maxEntries: 2)
+      currentSock.ev.emit('messages.upsert', {
+        type: 'notify',
+        messages: [
+          {
+            key: { id: 'm-lid-a', fromMe: false, remoteJid: '22222222222222@lid', senderPn: '5511988882222@s.whatsapp.net' },
+            message: { conversation: 'Cliente A' },
+          },
+          {
+            key: { id: 'm-lid-b', fromMe: false, remoteJid: '33333333333333@lid', senderPn: '5511988883333@s.whatsapp.net' },
+            message: { conversation: 'Cliente B' },
+          },
+        ],
+      });
+      await new Promise((r) => setTimeout(r, 15));
+      // Primeiro @lid (11111...) foi evictado pelo FIFO de tamanho 2
+      currentSock.ev.emit('messages.upsert', {
+        type: 'notify',
+        messages: [
+          {
+            key: { id: 'm-lid-evicted', fromMe: false, remoteJid: '11111111111111@lid' },
+            message: { conversation: 'Apos evict' },
+          },
+        ],
+      });
+      await new Promise((r) => setTimeout(r, 15));
+      assert.equal(inboundEvents.at(-1).chatId, '11111111111111@lid');
+      assert.equal(inboundEvents.at(-1).rawChatId, undefined);
+
+      // 5. fromMe: true texto e foto sem legenda disparam onHumanReplyDetected com canonicalChatJid
+      const nowSec = Math.floor(Date.now() / 1000);
+      currentSock.ev.emit('messages.upsert', {
+        type: 'notify',
+        messages: [
+          {
+            key: { id: 'phone-txt-1', fromMe: true, remoteJid: '22222222222222@lid' },
+            messageTimestamp: nowSec,
+            message: { conversation: 'Olá, aqui é a loja pelo celular!' },
+          },
+          {
+            key: { id: 'phone-img-1', fromMe: true, remoteJid: '22222222222222@lid' },
+            messageTimestamp: nowSec,
+            message: { imageMessage: { mimetype: 'image/jpeg' } },
+          },
+        ],
+      });
+      await new Promise((r) => setTimeout(r, 15));
+      assert.equal(humanReplies.length, 2);
+      assert.equal(humanReplies[0].chatId, '5511988882222@s.whatsapp.net');
+      assert.equal(humanReplies[0].rawChatId, '22222222222222@lid');
+      assert.equal(humanReplies[0].text, 'Olá, aqui é a loja pelo celular!');
+      assert.equal(humanReplies[0].hasMedia, false);
+      assert.equal(humanReplies[1].chatId, '5511988882222@s.whatsapp.net');
+      assert.equal(humanReplies[1].text, '');
+      assert.equal(humanReplies[1].hasMedia, true);
+      assert.equal(humanReplies[1].mediaType, 'image');
+
+      // 6. Corrida de eco do bot: fromMe chega ANTES de sock.sendMessage resolver sent.key.id
+      holdSendResolve = () => {};
+      const sendPromise = adapter.sendMessage('pme:prt-o3', '5511988882222@s.whatsapp.net', {
+        type: 'text',
+        text: 'Resposta enviada pelo Max agora',
+      });
+      await new Promise((r) => setTimeout(r, 10));
+      await currentSock.ev.emit('messages.upsert', {
+        type: 'notify',
+        messages: [
+          {
+            key: { id: 'early-echo-id', fromMe: true, remoteJid: '5511988882222@s.whatsapp.net' },
+            messageTimestamp: nowSec,
+            message: { conversation: 'Resposta enviada pelo Max agora' },
+          },
+        ],
+      });
+      const release = holdSendResolve;
+      holdSendResolve = null;
+      release();
+      await sendPromise;
+      assert.equal(humanReplies.length, 2, 'Bot echo racing ahead of sendMessage must NOT trigger human reply');
+
+      // 7. Bloqueios negativos de fromMe: timestamp antigo, protocolMessage, grupo @g.us, status@broadcast
+      await currentSock.ev.emit('messages.upsert', {
+        type: 'notify',
+        messages: [
+          {
+            key: { id: 'old-1', fromMe: true, remoteJid: '5511988882222@s.whatsapp.net' },
+            messageTimestamp: nowSec - 120,
+            message: { conversation: 'Sync antigo' },
+          },
+          {
+            key: { id: 'proto-1', fromMe: true, remoteJid: '5511988882222@s.whatsapp.net' },
+            messageTimestamp: nowSec,
+            message: { protocolMessage: { type: 0 } },
+          },
+          {
+            key: { id: 'grp-1', fromMe: true, remoteJid: '120363000000@g.us' },
+            messageTimestamp: nowSec,
+            message: { conversation: 'Mensagem de grupo' },
+          },
+          {
+            key: { id: 'status-1', fromMe: true, remoteJid: 'status@broadcast' },
+            messageTimestamp: nowSec,
+            message: { conversation: 'Status' },
+          },
+        ],
+      });
+      assert.equal(humanReplies.length, 2);
+
+      // 8. forceResetPairing limpa lidToPnMap
+      await adapter.forceResetPairing('pme:prt-o3');
+      await currentSock.ev.emit('messages.upsert', {
+        type: 'notify',
+        messages: [
+          {
+            key: { id: 'after-reset', fromMe: false, remoteJid: '22222222222222@lid' },
+            message: { conversation: 'Apos reset' },
+          },
+        ],
+      });
+      assert.equal(inboundEvents.at(-1).chatId, '22222222222222@lid');
+
+      // 9. autoPauseOnPhoneReply: false (ou env WA_AUTO_PAUSE_ON_PHONE_REPLY=false) suprime callback
+      const prevEnv = process.env.WA_AUTO_PAUSE_ON_PHONE_REPLY;
+      process.env.WA_AUTO_PAUSE_ON_PHONE_REPLY = 'false';
+      let disabledHits = 0;
+      const adapterOff = new WhatsAppBaileysAdapter({
+        authDirResolver: (sk) => path.join(tmpDir, 'off', sk.replace(/:/g, '_')),
+        onHumanReplyDetected: () => {
+          disabledHits += 1;
+        },
+        baileysLoader: () => ({
+          makeWASocket: () => makeMockSock(),
+          default: () => makeMockSock(),
+          useMultiFileAuthState: async () => ({ state: {}, saveCreds: async () => {} }),
+          fetchLatestBaileysVersion: async () => ({ version: [2, 3000, 1] }),
+          DisconnectReason: { loggedOut: 401 },
+          Browsers: { ubuntu: () => ['Ubuntu', 'Chrome', '22.04.4'] },
+        }),
+      });
+      try {
+        await adapterOff.connect('pme:prt-off');
+        currentSock.ev.emit('connection.update', { connection: 'open' });
+        await currentSock.ev.emit('messages.upsert', {
+          type: 'notify',
+          messages: [
+            {
+              key: { id: 'off-1', fromMe: true, remoteJid: '5511988882222@s.whatsapp.net' },
+              messageTimestamp: Math.floor(Date.now() / 1000),
+              message: { conversation: 'Nao deve pausar com flag false' },
+            },
+          ],
+        });
+        assert.equal(disabledHits, 0);
+      } finally {
+        await adapterOff.close();
+        if (prevEnv === undefined) delete process.env.WA_AUTO_PAUSE_ON_PHONE_REPLY;
+        else process.env.WA_AUTO_PAUSE_ON_PHONE_REPLY = prevEnv;
+      }
+    } finally {
+      await adapter.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

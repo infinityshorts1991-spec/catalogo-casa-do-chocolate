@@ -16,7 +16,10 @@ const { CatalogService } = require('../core/domain/CatalogService');
 const { PromptPin } = require('../core/ai/PromptPin');
 const { InputGuard } = require('../core/ai/InputGuard');
 const { LlmRouter } = require('../core/ai/LlmRouter');
-const { AtomicOutputGuard } = require('../core/ai/AtomicOutputGuard');
+const {
+  AtomicOutputGuard,
+  detectHumanHandoffClaim,
+} = require('../core/ai/AtomicOutputGuard');
 const {
   AgentEngine,
   HUMAN_HANDOFF_FIRST_TURN_NOTICE,
@@ -1791,6 +1794,183 @@ describe('Layer 3 — Motor Agêntico, Trava Atômica (Elo 3) & VoiceAdapter', (
       assert.equal(t2.text.includes(SAC_HUMAN_OFFER_NOTICE), false);
     } finally {
       offFx.dbManager.close();
+    }
+  });
+
+  test('17. Trava Atômica de Transbordo Humano (Onda 1): detectHumanHandoffClaim, LLM_CLAIMED_HANDOFF, PHANTOM_HANDOFF_CLAIM e novas frases de pedido', async () => {
+    // 17a: Unitário detectHumanHandoffClaim — positivos
+    const positiveClaims = [
+      'Encaminhei seu atendimento para nossa equipe humana.',
+      'Transferi a conversa para um atendente agora.',
+      'Passei você para nossa equipe.',
+      'Vou encaminhar seu caso para nossa equipe humana.',
+      'Estou transferindo você para um atendente.',
+      'Encaminharei para nossa equipe humana confirmar.',
+      'Um atendente vai assumir por aqui.',
+      'Nossa equipe humana entrará em contato em breve.',
+      'Alguém da equipe continuará por aqui.',
+      'O assistente automático ficará pausado.',
+      'A IA foi pausada por aqui.',
+      'Pausando o atendimento agora.',
+    ];
+    for (const sample of positiveClaims) {
+      assert.equal(
+        detectHumanHandoffClaim(sample),
+        true,
+        `Expected positive handoff claim for "${sample}"`
+      );
+    }
+
+    // 17b: Unitário detectHumanHandoffClaim — negativos (ofertas informativas/condicionais e negações)
+    const negativeClaims = [
+      HUMAN_HANDOFF_FIRST_TURN_NOTICE,
+      SAC_HUMAN_OFFER_NOTICE,
+      'Se preferir falar com um atendente humano, basta dizer "atendimento humano".',
+      'Caso necessite falar com um atendente humano, estamos à disposição.',
+      'Você pode pedir atendimento humano quando quiser.',
+      'A equipe humana pode confirmar se você preferir.',
+      'Não transferi para humano ainda.',
+      'Ainda não encaminhei para nossa equipe.',
+      'Quer que eu encaminhe para nossa equipe humana?',
+      'Posso transferir você para um atendente?',
+      'Deseja falar com alguém da equipe?',
+      new AtomicOutputGuard().handoffFallbackText,
+    ];
+    for (const sample of negativeClaims) {
+      assert.equal(
+        detectHumanHandoffClaim(sample),
+        false,
+        `Expected negative handoff claim for "${sample}"`
+      );
+    }
+
+    // Validação PromptPin e ausência de R$ / "instabilidade" no fallback
+    const fallback = new AtomicOutputGuard().handoffFallbackText;
+    assert.equal(PromptPin.scanForbidden(fallback, 'handoff_fallback').length, 0);
+    assert.equal(/R\$/.test(fallback), false);
+    assert.equal(/instabilidade/i.test(fallback), false);
+
+    // 17c: Novas frases de detectHumanHandoffRequest
+    const newReqPositives = [
+      'quero falar com alguém',
+      'falar com o dono',
+      'chama o responsável',
+      'falar com a responsável',
+      'pode chamar alguém',
+    ];
+    for (const phrase of newReqPositives) {
+      assert.equal(
+        detectHumanHandoffRequest(phrase),
+        true,
+        `Expected positive handoff request for "${phrase}"`
+      );
+    }
+    for (const phrase of [
+      'atendente',
+      'Já falei com o atendente que prefiro sexta-feira.',
+      'o atendente me avisou',
+    ]) {
+      assert.equal(detectHumanHandoffRequest(phrase), false);
+    }
+
+    // 17d: softPause: true + LLM alegando handoff sem tool -> promovido para LLM_CLAIMED_HANDOFF
+    const claimFx = createAgentFixture({
+      nowFn: () => new Date('2026-12-03T14:00:00-03:00'),
+      llmRouter: {
+        async generate() {
+          return {
+            ok: true,
+            status: 'SUCCESS',
+            providerUsed: 'mock',
+            model: 'mock-1',
+            text: 'Encaminhei seu atendimento para nossa equipe humana.',
+            toolCalls: [],
+          };
+        },
+      },
+    });
+    try {
+      const turn = await claimFx.agent.processTurn({
+        partnerId: claimFx.partner.id,
+        conversationId: claimFx.conversation.id,
+        customerId: claimFx.customer.id,
+        message: 'Preciso confirmar um detalhe especial.',
+      });
+      assert.equal(turn.ok, true);
+      assert.equal(turn.blocked, false);
+      assert.equal(turn.humanHandoff?.triggered, true);
+      assert.equal(turn.humanHandoff?.reason, 'LLM_CLAIMED_HANDOFF');
+      assert.match(turn.text, /assistente autom[aá]tico ficar[aá] pausado/i);
+    } finally {
+      claimFx.dbManager.close();
+    }
+
+    // 17e: softPause: false + LLM alegando handoff -> bloqueado com PHANTOM_HANDOFF_CLAIM
+    const blockFx = createAgentFixture({
+      nowFn: () => new Date('2026-12-03T14:00:00-03:00'),
+      llmRouter: {
+        async generate() {
+          return {
+            ok: true,
+            status: 'SUCCESS',
+            providerUsed: 'mock',
+            model: 'mock-1',
+            text: 'Encaminhei seu atendimento para nossa equipe humana.',
+            toolCalls: [],
+          };
+        },
+      },
+    });
+    try {
+      blockFx.partnerRepo.update(blockFx.partner.id, {
+        featureFlags: { softPause: false },
+      });
+      const blockedTurn = await blockFx.agent.processTurn({
+        partnerId: blockFx.partner.id,
+        conversationId: blockFx.conversation.id,
+        customerId: blockFx.customer.id,
+        message: 'Preciso confirmar um detalhe especial.',
+      });
+      assert.equal(blockedTurn.ok, false);
+      assert.equal(blockedTurn.blocked, true);
+      assert.equal(blockedTurn.reason, 'PHANTOM_HANDOFF_CLAIM');
+      assert.equal(blockedTurn.guard.reason, 'PHANTOM_HANDOFF_CLAIM');
+      assert.equal(blockedTurn.humanHandoff, undefined);
+      assert.equal(blockedTurn.text, new AtomicOutputGuard().handoffFallbackText);
+    } finally {
+      blockFx.dbManager.close();
+    }
+
+    // 17f: Oferta informativa do Modo SAC / 1ª resposta NÃO aciona LLM_CLAIMED_HANDOFF
+    const offerFx = createAgentFixture({
+      nowFn: () => new Date('2026-12-03T14:00:00-03:00'),
+      llmRouter: {
+        async generate() {
+          return {
+            ok: true,
+            status: 'SUCCESS',
+            providerUsed: 'mock',
+            model: 'mock-1',
+            text: 'Olá! Se preferir falar com um atendente humano, basta dizer "atendimento humano".',
+            toolCalls: [],
+          };
+        },
+      },
+    });
+    try {
+      offerFx.partnerRepo.update(offerFx.partner.id, {
+        featureFlags: { softPause: true, sacMode: true, sacFaqText: '' },
+      });
+      const offerTurn = await offerFx.agent.processTurn({
+        partnerId: offerFx.partner.id,
+        conversationId: offerFx.conversation.id,
+        customerId: offerFx.customer.id,
+        message: 'Oi, tudo bem?',
+      });
+      assert.equal(offerTurn.ok, true);
+      assert.equal(offerTurn.humanHandoff, null);
+    } finally {
+      offerFx.dbManager.close();
     }
   });
 });

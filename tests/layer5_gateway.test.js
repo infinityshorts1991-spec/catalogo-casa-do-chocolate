@@ -2902,4 +2902,554 @@ describe('Layer 5 — Gateway REST, Eventos/Webhooks & Boot E2E', () => {
       await fx.cleanup();
     }
   });
+
+  test('Onda 1 E2E: LLM alega handoff sem SAC_UNRESOLVED_ESCALATION -> SessionManager pausa (LLM_CLAIMED_HANDOFF) e silencia próxima msg', async () => {
+    const fx = await createE2EFixture({
+      nowFn: () => new Date('2026-12-03T14:00:00-03:00'),
+      llmRouter: {
+        circuitBreaker: {},
+        async generate() {
+          return {
+            ok: true,
+            status: 'SUCCESS',
+            providerUsed: 'mock',
+            model: 'm1',
+            text: 'Encaminhei seu atendimento para nossa equipe humana.',
+            toolCalls: [],
+          };
+        },
+      },
+    });
+    try {
+      const regRes = await fetch(`${fx.baseUrl}/api/v1/auth/register`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          id: 'prt-claim-e2e',
+          email: 'claim-e2e@autonmax.local',
+          password: 'Password@123',
+          displayName: 'Loja Claim E2E',
+        }),
+      });
+      assert.equal(regRes.status, 201);
+      const token = (await regRes.json()).data.token;
+      const partnerId = 'prt-claim-e2e';
+
+      const sessRes = await fetch(`${fx.baseUrl}/api/v1/channels/sessions`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ partnerId, lineId: 'default' }),
+      });
+      assert.equal(sessRes.status, 201);
+      fx.baileysAdapter.partnerIdResolver = () => partnerId;
+
+      const jid = '5511966660002@s.whatsapp.net';
+      const callOrder = [];
+      const origEnqueue = fx.sessionManager.queueRepository.enqueueOutbox.bind(
+        fx.sessionManager.queueRepository
+      );
+      const origPause = fx.sessionManager.pauseController.pause.bind(
+        fx.sessionManager.pauseController
+      );
+      fx.sessionManager.queueRepository.enqueueOutbox = (...args) => {
+        callOrder.push('enqueueOutbox');
+        return origEnqueue(...args);
+      };
+      fx.sessionManager.pauseController.pause = (...args) => {
+        callOrder.push('pause');
+        return origPause(...args);
+      };
+
+      const logLines = [];
+      const origLog = console.log;
+      console.log = (...args) => {
+        logLines.push(args.join(' '));
+        return origLog.apply(console, args);
+      };
+
+      try {
+        fx.mockSock.ev.emit('messages.upsert', {
+          type: 'notify',
+          messages: [
+            {
+              key: { id: 'wa-claim-1', fromMe: false, remoteJid: jid },
+              pushName: 'Bia',
+              message: { conversation: 'Pode verificar isso pra mim?' },
+            },
+          ],
+        });
+        await new Promise((r) => setTimeout(r, 90));
+      } finally {
+        console.log = origLog;
+        fx.sessionManager.queueRepository.enqueueOutbox = origEnqueue;
+        fx.sessionManager.pauseController.pause = origPause;
+      }
+
+      assert.deepEqual(callOrder, ['enqueueOutbox', 'pause']);
+      assert.ok(
+        logLines.some((l) => l.includes('[AUTO_PAUSE_HUMAN_HANDOFF]') && l.includes('LLM_CLAIMED_HANDOFF')),
+        `Expected LLM_CLAIMED_HANDOFF log, got: ${JSON.stringify(logLines)}`
+      );
+
+      const d1 = await fx.outboxWorker.processOnce();
+      assert.equal(d1.sent, 1);
+
+      const conv1 = fx.conversationRepository.findByExternalChat(partnerId, 'whatsapp', jid);
+      assert.equal(conv1.is_paused, 1);
+      assert.equal(conv1.human_requested, 1);
+
+      // Next message from client must be silenced and recorded in paused_context_json
+      const sentBefore = fx.sentSockets.length;
+      fx.mockSock.ev.emit('messages.upsert', {
+        type: 'notify',
+        messages: [
+          {
+            key: { id: 'wa-claim-2', fromMe: false, remoteJid: jid },
+            pushName: 'Bia',
+            message: { conversation: 'Oi, alguem pode responder?' },
+          },
+        ],
+      });
+      await new Promise((r) => setTimeout(r, 90));
+      const d2 = await fx.outboxWorker.processOnce();
+      assert.equal(d2.sent, 0);
+      assert.equal(fx.sentSockets.length, sentBefore);
+
+      const conv2 = fx.conversationRepository.findByExternalChat(partnerId, 'whatsapp', jid);
+      assert.ok(Array.isArray(conv2.paused_context));
+      assert.equal(conv2.paused_context.length, 1);
+      assert.equal(conv2.paused_context[0].role, 'customer');
+      assert.equal(conv2.paused_context[0].text, 'Oi, alguem pode responder?');
+    } finally {
+      await fx.cleanup();
+    }
+  });
+
+  test('Onda 2: GET /conversations retorna last_customer_message (INBOUND vs paused_context vs null) e POST .../pause emite SSE', async () => {
+    const fx = await createE2EFixture();
+    try {
+      const regRes = await fetch(`${fx.baseUrl}/api/v1/auth/register`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          id: 'prt-conv-o2',
+          email: 'conv-o2@autonmax.local',
+          password: 'Password@123',
+          displayName: 'Loja Conv O2',
+        }),
+      });
+      assert.equal(regRes.status, 201);
+      const token = (await regRes.json()).data.token;
+      const partnerId = 'prt-conv-o2';
+
+      const cust = fx.customerRepository.upsert({
+        id: 'cust-o2-a',
+        partnerId,
+        channel: 'whatsapp',
+        externalId: '5511999900001@s.whatsapp.net',
+        name: 'Cliente A',
+      });
+      const custB = fx.customerRepository.upsert({
+        id: 'cust-o2-b',
+        partnerId,
+        channel: 'whatsapp',
+        externalId: '5511999900002@s.whatsapp.net',
+        name: 'Cliente B',
+      });
+      const custC = fx.customerRepository.upsert({
+        id: 'cust-o2-c',
+        partnerId,
+        channel: 'whatsapp',
+        externalId: '5511999900003@s.whatsapp.net',
+        name: 'Cliente C',
+      });
+
+      // Conv A: INBOUND followed by newer OUTBOUND (bot reply must be ignored)
+      const convA = fx.conversationRepository.upsertConversation({
+        id: 'conv-o2-a',
+        partnerId,
+        customerId: cust.id,
+        channel: 'whatsapp',
+        externalChatId: '5511999900001@s.whatsapp.net',
+      });
+      fx.conversationRepository.addMessage({
+        conversationId: convA.id,
+        partnerId,
+        direction: 'INBOUND',
+        role: 'user',
+        content: 'Quero saber   sobre\na caixa presente',
+      });
+      fx.conversationRepository.addMessage({
+        conversationId: convA.id,
+        partnerId,
+        direction: 'OUTBOUND',
+        role: 'assistant',
+        content: 'Resposta mais nova do bot que não deve aparecer',
+      });
+
+      // Conv B: paused conversation where customer wrote in paused_context newer than messages,
+      // and operator wrote an even newer entry in paused_context (operator must be ignored)
+      const convB = fx.conversationRepository.upsertConversation({
+        id: 'conv-o2-b',
+        partnerId,
+        customerId: custB.id,
+        channel: 'whatsapp',
+        externalChatId: '5511999900002@s.whatsapp.net',
+      });
+      fx.conversationRepository.addMessage({
+        conversationId: convB.id,
+        partnerId,
+        direction: 'INBOUND',
+        role: 'user',
+        content: 'Mensagem antiga antes da pausa',
+      });
+      const futureTs = Date.now() + 60_000;
+      fx.conversationRepository.setPaused(convB.id, true, {
+        partnerId,
+        humanRequested: true,
+        pausedContext: [
+          { ts: futureTs, role: 'customer', text: 'Estou esperando retorno humano' },
+          { ts: futureTs + 5_000, role: 'operator', text: 'Resposta do operador mais nova' },
+        ],
+      });
+
+      // Conv C: no customer message at all (only operator outbound)
+      const convC = fx.conversationRepository.upsertConversation({
+        id: 'conv-o2-c',
+        partnerId,
+        customerId: custC.id,
+        channel: 'whatsapp',
+        externalChatId: '5511999900003@s.whatsapp.net',
+      });
+      fx.conversationRepository.addMessage({
+        conversationId: convC.id,
+        partnerId,
+        direction: 'OUTBOUND',
+        role: 'operator',
+        content: 'Olá! Podemos ajudar?',
+      });
+
+      const listRes = await fetch(`${fx.baseUrl}/api/v1/partners/${partnerId}/conversations`, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      assert.equal(listRes.status, 200);
+      const list = (await listRes.json()).data;
+      const byId = new Map(list.map((c) => [c.id, c]));
+
+      assert.equal(byId.get(convA.id).last_customer_message, 'Quero saber sobre a caixa presente');
+      assert.equal(typeof byId.get(convA.id).last_customer_message_at, 'number');
+      assert.equal(byId.get(convB.id).last_customer_message, 'Estou esperando retorno humano');
+      assert.equal(byId.get(convB.id).last_customer_message_at, futureTs);
+      assert.equal(byId.get(convC.id).last_customer_message, null);
+      assert.equal(byId.get(convC.id).last_customer_message_at, null);
+
+      // Verify POST .../pause emits SSE conversation.pause_changed for both true and false
+      const sseEvents = [];
+      const origBroadcast = fx.sseManager.broadcast.bind(fx.sseManager);
+      fx.sseManager.broadcast = (evt) => {
+        sseEvents.push(evt);
+        return origBroadcast(evt);
+      };
+      try {
+        const pOn = await fetch(
+          `${fx.baseUrl}/api/v1/partners/${partnerId}/conversations/${convA.id}/pause`,
+          {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${token}`,
+            },
+            body: JSON.stringify({ paused: true }),
+          }
+        );
+        assert.equal(pOn.status, 200);
+
+        const pOff = await fetch(
+          `${fx.baseUrl}/api/v1/partners/${partnerId}/conversations/${convA.id}/pause`,
+          {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${token}`,
+            },
+            body: JSON.stringify({ paused: false }),
+          }
+        );
+        assert.equal(pOff.status, 200);
+      } finally {
+        fx.sseManager.broadcast = origBroadcast;
+      }
+
+      const pauseEvts = sseEvents.filter(
+        (e) =>
+          e?.eventType === 'conversation.pause_changed' &&
+          e?.partnerId === partnerId &&
+          e?.payload?.conversationId === convA.id
+      );
+      assert.equal(pauseEvts.length, 2);
+      assert.equal(pauseEvts[0].payload.paused, true);
+      assert.equal(pauseEvts[0].payload.humanRequested, true);
+      assert.equal(pauseEvts[1].payload.paused, false);
+      assert.equal(pauseEvts[1].payload.humanRequested, false);
+    } finally {
+      await fx.cleanup();
+    }
+  });
+
+  test('Onda 3: UTC em toEpochMs, paused_context fora de ordem, isolamento SSE do /pause, legacy @lid e handleOperatorPhoneReply', async () => {
+    const fx = await createE2EFixture({
+      nowFn: () => new Date('2026-12-03T14:00:00-03:00'),
+      llmRouter: {
+        circuitBreaker: {},
+        async generate() {
+          return {
+            ok: true,
+            status: 'SUCCESS',
+            providerUsed: 'mock',
+            model: 'm1',
+            text: 'Olá, como posso ajudar?',
+            toolCalls: [],
+          };
+        },
+      },
+    });
+    try {
+      const regA = await fetch(`${fx.baseUrl}/api/v1/auth/register`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          id: 'prt-o3-a',
+          email: 'o3a@autonmax.local',
+          password: 'Password@123',
+          displayName: 'Loja O3 A',
+        }),
+      });
+      assert.equal(regA.status, 201);
+      const tokenA = (await regA.json()).data.token;
+
+      const regB = await fetch(`${fx.baseUrl}/api/v1/auth/register`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          id: 'prt-o3-b',
+          email: 'o3b@autonmax.local',
+          password: 'Password@123',
+          displayName: 'Loja O3 B',
+        }),
+      });
+      assert.equal(regB.status, 201);
+
+      const cust1 = fx.customerRepository.upsert({
+        id: 'cust-o3-utc',
+        partnerId: 'prt-o3-a',
+        channel: 'whatsapp',
+        externalId: '5511970000001@s.whatsapp.net',
+      });
+      const convUtc = fx.conversationRepository.upsertConversation({
+        id: 'conv-o3-utc',
+        partnerId: 'prt-o3-a',
+        customerId: cust1.id,
+        channel: 'whatsapp',
+        externalChatId: '5511970000001@s.whatsapp.net',
+      });
+
+      // 1. UTC vs epoch ms dentro da janela de 3h (-03:00):
+      // messages.created_at = 2026-12-25 18:00:00 UTC (1766685600000)
+      // paused_context.ts = 2026-12-25T17:30:00Z (1766683800000) -> 30 min ANTES em UTC
+      // Se toEpochMs interpretasse created_at em local (-03:00), acharia que 18:00 local = 21:00 UTC (errado se invertido).
+      // Testando o caso crítico inverso: paused_context = 18:30 UTC (30 min DEPOIS) vs created_at = 18:00 UTC.
+      fx.dbManager
+        .getDb()
+        .prepare(
+          `INSERT INTO messages (id, conversation_id, partner_id, direction, role, content_type, content, metadata_json, created_at)
+           VALUES (?, ?, ?, 'INBOUND', 'user', 'text', ?, '{}', ?)`
+        )
+        .run('msg-o3-utc', convUtc.id, 'prt-o3-a', 'Mensagem 18h UTC', '2026-12-25 18:00:00');
+      const ts1830Utc = Date.parse('2026-12-25T18:30:00Z');
+      const ts1730Utc = Date.parse('2026-12-25T17:30:00Z');
+      // Out-of-order paused_context + whitespace-only entry with higher ts (must be ignored)
+      fx.conversationRepository.setPaused(convUtc.id, true, {
+        partnerId: 'prt-o3-a',
+        humanRequested: true,
+        pausedContext: [
+          { ts: ts1830Utc, role: 'customer', text: 'Mais recente 18h30 UTC' },
+          { ts: ts1730Utc, role: 'customer', text: 'Mais antiga 17h30 UTC' },
+          { ts: ts1830Utc + 60_000, role: 'customer', text: '   \n\t  ' },
+        ],
+      });
+
+      // Whitespace-only conversation returns null
+      const custWs = fx.customerRepository.upsert({
+        id: 'cust-o3-ws',
+        partnerId: 'prt-o3-a',
+        channel: 'whatsapp',
+        externalId: '5511970000002@s.whatsapp.net',
+      });
+      const convWs = fx.conversationRepository.upsertConversation({
+        id: 'conv-o3-ws',
+        partnerId: 'prt-o3-a',
+        customerId: custWs.id,
+        channel: 'whatsapp',
+        externalChatId: '5511970000002@s.whatsapp.net',
+      });
+      fx.conversationRepository.setPaused(convWs.id, true, {
+        partnerId: 'prt-o3-a',
+        humanRequested: true,
+        pausedContext: [{ ts: ts1830Utc, role: 'customer', text: '   ' }],
+      });
+
+      const listRes = await fetch(`${fx.baseUrl}/api/v1/partners/prt-o3-a/conversations`, {
+        headers: { Authorization: `Bearer ${tokenA}` },
+      });
+      assert.equal(listRes.status, 200);
+      const byId = new Map((await listRes.json()).data.map((c) => [c.id, c]));
+      assert.equal(byId.get(convUtc.id).last_customer_message, 'Mais recente 18h30 UTC');
+      assert.equal(byId.get(convUtc.id).last_customer_message_at, ts1830Utc);
+      assert.equal(byId.get(convWs.id).last_customer_message, null);
+
+      // 2. Isolamento multi-tenant SSE em POST .../pause (Partner A recebe 1 evento, Partner B recebe 0)
+      const receivedA = [];
+      const receivedB = [];
+      const reqA = new EventEmitter();
+      const reqB = new EventEmitter();
+      const fakeResA = Object.assign(new EventEmitter(), {
+        writeHead() {},
+        write(chunk) { receivedA.push(String(chunk)); },
+        end() {},
+      });
+      const fakeResB = Object.assign(new EventEmitter(), {
+        writeHead() {},
+        write(chunk) { receivedB.push(String(chunk)); },
+        end() {},
+      });
+      fx.sseManager.subscribe(reqA, fakeResA, { partnerId: 'prt-o3-a' });
+      fx.sseManager.subscribe(reqB, fakeResB, { partnerId: 'prt-o3-b' });
+      try {
+        const pRes = await fetch(
+          `${fx.baseUrl}/api/v1/partners/prt-o3-a/conversations/${convUtc.id}/pause`,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${tokenA}` },
+            body: JSON.stringify({ paused: false }),
+          }
+        );
+        assert.equal(pRes.status, 200);
+        const aPauseFrames = receivedA.filter((c) => c.includes('event: conversation.pause_changed'));
+        const bPauseFrames = receivedB.filter((c) => c.includes('event: conversation.pause_changed'));
+        assert.equal(aPauseFrames.length, 1);
+        assert.equal(bPauseFrames.length, 0);
+      } finally {
+        reqA.emit('close');
+        reqB.emit('close');
+      }
+
+      // 3. SessionManager respeita legacyConv (@lid) pausada quando mensagem chega com chatId canônico + rawChatId
+      const lidJid = '55555555555555@lid';
+      const pnJid = '5511970009999@s.whatsapp.net';
+      const legacyCust = fx.customerRepository.upsert({
+        partnerId: 'prt-o3-a',
+        channel: 'whatsapp',
+        externalId: lidJid,
+        name: 'Legado LID',
+      });
+      const legacyConv = fx.conversationRepository.upsertConversation({
+        partnerId: 'prt-o3-a',
+        customerId: legacyCust.id,
+        channel: 'whatsapp',
+        externalChatId: lidJid,
+      });
+      fx.conversationRepository.setPaused(legacyConv.id, true, {
+        partnerId: 'prt-o3-a',
+        humanRequested: true,
+      });
+      // Também existe uma canonicalConv despausada (split pré-existente)
+      const pnCust = fx.customerRepository.upsert({
+        partnerId: 'prt-o3-a',
+        channel: 'whatsapp',
+        externalId: pnJid,
+      });
+      fx.conversationRepository.upsertConversation({
+        partnerId: 'prt-o3-a',
+        customerId: pnCust.id,
+        channel: 'whatsapp',
+        externalChatId: pnJid,
+      });
+
+      const legacyRes = await fx.sessionManager.handleIncomingEvent({
+        eventKey: 'pme:prt-o3-a:legacy-1',
+        msgId: 'legacy-1',
+        sessionKey: 'pme:prt-o3-a',
+        partnerId: 'prt-o3-a',
+        channel: 'whatsapp',
+        chatId: pnJid,
+        rawChatId: lidJid,
+        text: 'Oi, ainda estou falando com o humano',
+      });
+      assert.equal(legacyRes.paused, true);
+      assert.equal(legacyRes.legacyLidPaused, true);
+      assert.equal(legacyRes.conversationId, legacyConv.id);
+
+      // 4. handleOperatorPhoneReply (texto + foto sem legenda) pausa conversa ativa e silencia próxima msg da cliente
+      const phoneJid = '5511970008888@s.whatsapp.net';
+      const activeCust = fx.customerRepository.upsert({
+        partnerId: 'prt-o3-a',
+        channel: 'whatsapp',
+        externalId: phoneJid,
+        name: 'Carla',
+      });
+      const activeConv = fx.conversationRepository.upsertConversation({
+        partnerId: 'prt-o3-a',
+        customerId: activeCust.id,
+        channel: 'whatsapp',
+        externalChatId: phoneJid,
+      });
+      assert.equal(activeConv.is_paused, 0);
+
+      const r1 = await fx.sessionManager.handleOperatorPhoneReply({
+        sessionKey: 'pme:prt-o3-a',
+        chatId: phoneJid,
+        text: 'Oi Carla, vou te mandar a foto agora!',
+        hasMedia: false,
+        mediaType: 'text',
+      });
+      assert.equal(r1.paused, true);
+      assert.equal(r1.newlyPaused, true);
+
+      const r2 = await fx.sessionManager.handleOperatorPhoneReply({
+        sessionKey: 'pme:prt-o3-a',
+        chatId: phoneJid,
+        text: '',
+        hasMedia: true,
+        mediaType: 'image',
+      });
+      assert.equal(r2.paused, true);
+      assert.equal(r2.newlyPaused, false);
+
+      const pausedConv = fx.conversationRepository.findById(activeConv.id, { partnerId: 'prt-o3-a' });
+      assert.equal(pausedConv.is_paused, 1);
+      assert.equal(pausedConv.human_requested, 1);
+      assert.equal(pausedConv.paused_context.length, 2);
+      assert.equal(pausedConv.paused_context[0].role, 'operator');
+      assert.equal(pausedConv.paused_context[1].text, '[Mídia enviada pela equipe: imagem]');
+
+      const suppressed = await fx.sessionManager.handleIncomingEvent({
+        eventKey: 'pme:prt-o3-a:after-phone-1',
+        msgId: 'after-phone-1',
+        sessionKey: 'pme:prt-o3-a',
+        partnerId: 'prt-o3-a',
+        channel: 'whatsapp',
+        chatId: phoneJid,
+        text: 'Adorei a foto!',
+      });
+      assert.equal(suppressed.paused, true);
+      const afterClient = fx.conversationRepository.findById(activeConv.id, { partnerId: 'prt-o3-a' });
+      assert.equal(afterClient.paused_context.at(-1).role, 'customer');
+      assert.equal(afterClient.paused_context.at(-1).text, 'Adorei a foto!');
+    } finally {
+      await fx.cleanup();
+    }
+  });
 });
